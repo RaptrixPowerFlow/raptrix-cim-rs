@@ -24,7 +24,7 @@ use memmap2::MmapOptions;
 
 use crate::io::row_count_metadata_key;
 use crate::schema::{
-    BRANDING, METADATA_KEY_BRANDING, METADATA_KEY_RPF_VERSION, METADATA_KEY_VERSION, RPF_VERSION,
+    BRANDING, METADATA_KEY_BRANDING, METADATA_KEY_RPF_VERSION, METADATA_KEY_VERSION,
     SCHEMA_VERSION, TABLE_METADATA, TableOwnership, is_solver_root_metadata_key, table_ownership,
 };
 
@@ -379,11 +379,30 @@ pub fn apply_rpf_patch(
             metadata.insert(key.clone(), value.clone());
         }
     }
-    metadata.insert(METADATA_KEY_BRANDING.to_string(), BRANDING.to_string());
-    metadata.insert(METADATA_KEY_VERSION.to_string(), SCHEMA_VERSION.to_string());
+    let source_meta = source.schema.metadata();
+    let preserved_version = source_meta
+        .get(METADATA_KEY_VERSION)
+        .map(String::as_str)
+        .unwrap_or(SCHEMA_VERSION);
+    let preserved_rpf_version = source_meta
+        .get(METADATA_KEY_RPF_VERSION)
+        .map(String::as_str)
+        .unwrap_or(preserved_version);
+    let preserved_branding = source_meta
+        .get(METADATA_KEY_BRANDING)
+        .map(String::as_str)
+        .unwrap_or(BRANDING);
+    metadata.insert(
+        METADATA_KEY_BRANDING.to_string(),
+        preserved_branding.to_string(),
+    );
+    metadata.insert(
+        METADATA_KEY_VERSION.to_string(),
+        preserved_version.to_string(),
+    );
     metadata.insert(
         METADATA_KEY_RPF_VERSION.to_string(),
-        RPF_VERSION.to_string(),
+        preserved_rpf_version.to_string(),
     );
     for (table_name, rows) in &logical_rows_by_table {
         metadata.insert(row_count_metadata_key(table_name), rows.to_string());
@@ -401,9 +420,9 @@ pub fn apply_rpf_patch(
     })?;
     let mut writer = FileWriter::try_new(&mut output, &out_schema)
         .context("failed to initialize patched Arrow IPC FileWriter")?;
-    writer.write_metadata(METADATA_KEY_BRANDING, BRANDING);
-    writer.write_metadata(METADATA_KEY_VERSION, SCHEMA_VERSION);
-    writer.write_metadata(METADATA_KEY_RPF_VERSION, RPF_VERSION);
+    writer.write_metadata(METADATA_KEY_BRANDING, preserved_branding);
+    writer.write_metadata(METADATA_KEY_VERSION, preserved_version);
+    writer.write_metadata(METADATA_KEY_RPF_VERSION, preserved_rpf_version);
     writer
         .write(&out_batch)
         .context("failed writing patched root RPF record batch")?;

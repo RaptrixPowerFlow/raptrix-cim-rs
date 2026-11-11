@@ -51,7 +51,7 @@ Run this workflow on any of the following changes:
 
 ## Versioning Rules
 
-- Current gate: readers accept **v0.14.5** / **0.14.5** only. **v0.15.0** is the first supported product freeze, not this vocabulary cut.
+- Current gate: writers emit **v0.14.6**. Readers accept **v0.14.6** / **0.14.6** and **v0.14.5** / **0.14.5**. **v0.15.0** is the first supported product freeze, not this computational-load cut.
 - PATCH: same tables and columns. Includes a locked `params` vocabulary change that rejects the previous stamp. No dual-read and no key alias.
 - MINOR: wire-shape changes (new required or optional fields/tables/metadata keys, or a type change). `v0.15.0` stays reserved for the product freeze.
 - MAJOR: breaking wire-shape changes (required field or table rename/removal/reorder/type change) once the contract leaves 0.x.

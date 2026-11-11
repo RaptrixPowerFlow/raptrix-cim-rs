@@ -1,0 +1,30 @@
+{
+  "_provenance": "Synthetic public fixture. No utility case, no vendor model, no measured site data.",
+  "computational_load_profiles": [
+    {
+      "bus_id": 1001,
+      "facility_class": "ai_hpc",
+      "common_mode_group": "synthetic_wave1",
+      "priority": 1,
+      "max_step_drop_mw": 200.0,
+      "it_pe_fraction": 0.72,
+      "cooling_fraction": 0.22,
+      "cooling_trip_v_pu": 0.35,
+      "multi_sag_count": 2,
+      "multi_sag_window_s": 10.0,
+      "envelope_preset": "ercot_nogrr_282_2026",
+      "model_verified_unix": 1793491200,
+      "qualified_change_pending": false,
+      "poi_name": "Synthetic POI A"
+    },
+    {
+      "bus_id": 1002,
+      "facility_class": "mixed",
+      "common_mode_group": "synthetic_wave2",
+      "priority": 2,
+      "envelope_preset": "utility_internal_v3",
+      "qualified_change_pending": true,
+      "poi_name": "Synthetic POI B"
+    }
+  ]
+}

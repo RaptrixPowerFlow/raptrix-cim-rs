@@ -18,7 +18,7 @@ type_complexity = "allow"
 
 [package]
 name = "raptrix-cim-rs"
-version = "0.7.6"
+version = "0.7.7"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
@@ -35,11 +35,12 @@ quick-xml = { version = "0.39.2", features = ["serialize"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 clap = { version = "4.5", features = ["derive"] }
-raptrix-cim-arrow = { path = "raptrix-cim-arrow", version = "0.7.6" }
+raptrix-cim-arrow = { path = "raptrix-cim-arrow", version = "0.7.7" }
 
-# Arrow + Parquet for zero-copy CIM → columnar data pipeline
-arrow   = "59.3"
-parquet = { version = "59.3", features = ["arrow"] }
+# Rust Arrow IPC for the `.rpf` case file. This is arrow-rs 59.3, not PyArrow.
+# PyArrow 25.0.1 is the C++ library raptrix-core links. Do not treat those
+# numbers as one series, and do not add the `parquet` crate: RPF is not Parquet.
+arrow = "59.3"
 
 # anyhow gives beginner-friendly `?` error propagation in main()
 anyhow  = "1.0"

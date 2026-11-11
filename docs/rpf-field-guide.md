@@ -5,7 +5,7 @@ Copyright (c) 2026 Raptrix Power
 
 # RPF Field Guide — Plain-English Reference
 
-**Schema contract: v0.14.5 (readers accept v0.14.5 only) | Format: Apache Arrow IPC**
+**Schema contract: v0.14.6 (writers emit v0.14.6; readers also accept v0.14.5) | Format: Apache Arrow IPC**
 
 This guide explains every table and field in an `.rpf` file in plain English. It is written for engineers who need to read, validate, or build tools against RPF files without digging into Arrow source code. For the normative type-level contract see [schema-contract.md](schema-contract.md). Migration notes for the v0.14.0 additive MINOR are in [MIGRATION.md](../MIGRATION.md).
 
@@ -47,7 +47,7 @@ These are key-value strings in the Arrow file header. Every RPF reader should ch
 
 | Key | Example value | What it means |
 |---|---|---|
-| `raptrix.version` | `v0.14.5` | The schema contract version this file was written to. Writers emit `v0.14.5`. Readers accept `v0.14.5` / `0.14.5` only. |
+| `raptrix.version` | `v0.14.6` | The schema contract version this file was written to. Writers emit `v0.14.6`. Readers accept `v0.14.6` / `0.14.6` and `v0.14.5` / `0.14.5`. |
 | `rpf.identity.model` | `hybrid_solver_flat_v1` | **(v0.13.0+, optional)** Declares the hybrid identity model: dense `bus_id` foreign keys for solvers, plus optional equipment `mrid` where available. |
 | `raptrix.branding` | *(long string)* | Human-readable provenance string identifying the writing tool and copyright. |
 | `rpf.case_fingerprint` | `abc123...` | A deterministic hash of the case identity. Useful for de-duplication and reproducibility checks. |
@@ -422,6 +422,19 @@ One row per computational / large-load bus or load. Present when `metadata.compu
 | `ride_through_requirement` | **(v0.14.4+)** Must-remain-connected voltage and frequency bands. Separate from the facility transfer curves. |
 | `voltage_measurement` | **(v0.13.1+)** Measurement basis, filter `Tv` (ms), location, hysteresis. Default research filter ≈ 20 ms. |
 | `protection_settings_provenance` | **(v0.13.1+)** `site_verified` \| `oem_default` \| `study_assumption` plus optional `profile_id` / `effective_date`. |
+| `it_pe_fraction` | **(v0.14.6+)** Share of facility MW that is IT or power electronics, from 0 to 1. This is not the 0–100 `it_load_percent` scale. |
+| `cooling_fraction` | **(v0.14.6+)** Share of facility MW that is cooling, from 0 to 1. With `it_pe_fraction`, the two shares must add up to at most 1. |
+| `cooling_trip_v_pu` | **(v0.14.6+)** Voltage, in pu, below which a compliant site excludes cooling from the 90% recovery target. A documented deep-sag reference is 0.35 pu. The file does not compute the recovery. |
+| `multi_sag_count` / `multi_sag_window_s` | **(v0.14.6+)** Stated sag count and window in seconds. These are parameters, not a counter the file updates. |
+| `envelope_preset` | **(v0.14.6+)** Open string tag. No curve is stored in the tag. Reference tags: `nerc_prc_029_2026`, `pjm_att_d2_2026`, `ercot_nogrr_282_2026`, `wecc_llb_2026`. A custom tag is valid. An unrecognized tag is a warning, not a rejected file. The list lives in `KNOWN_ENVELOPE_PRESETS`. |
+| `model_verified_unix` | **(v0.14.6+)** Unix seconds when the model was verified. |
+| `qualified_change_pending` | **(v0.14.6+)** True when a qualified change is still pending, so consumers do not treat the site as verified. |
+
+A v0.14.5 file is still readable. These eight columns are absent there and read as null.
+
+Consumers, not this file, apply `P_post_recovery = 0.90 * P_0 * (1 - cooling_fraction)` when the site is compliant and the checked voltage is below `cooling_trip_v_pu`.
+
+RPF computational load profiles already support structured voltage and frequency transfer curves, reconnection parameters, and common-mode grouping for N-1/N-2 and cluster-trip screening on live cases. The additive fields in this schema version tighten alignment with emerging NERC CLO modeling data (IT/PE fraction, verification metadata) and regional ride-through envelopes (PJM, ERCOT cooling carve-outs, multi-sag limits). This enables efficient positive-sequence AC contingency screening of initial cluster trips and secondary overvoltage cascades—such as the July 22, 2026 Northern Virginia pattern—without requiring full electromagnetic-transient studies for every operating point.
 
 See [`V0131_VOLTAGE_TRANSFER_CURVE_RESEARCH.md`](V0131_VOLTAGE_TRANSFER_CURVE_RESEARCH.md) for the field validation matrix and PERC1 cross-walk.
 

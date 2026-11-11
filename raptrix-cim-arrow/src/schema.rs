@@ -7,13 +7,23 @@ Copyright (c) 2026 Raptrix Power
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-//! Arrow schema definitions for the Raptrix Power Interchange v0.14.5 profile.
+//! Arrow schema definitions for the Raptrix Power Interchange v0.14.6 profile.
+//!
+//! ## v0.14.6 — computational-load screening parameters (additive MINOR)
+//! Writers emit `v0.14.6`. Readers accept `v0.14.6` / `0.14.6` and retain
+//! `v0.14.5` / `0.14.5`. The 18 canonical tables are unchanged.
+//! `computational_load_profiles` gains eight trailing nullable columns:
+//! `it_pe_fraction`, `cooling_fraction`, `cooling_trip_v_pu`, `multi_sag_count`,
+//! `multi_sag_window_s`, `envelope_preset`, `model_verified_unix`, and
+//! `qualified_change_pending`. A v0.14.5 file pads those columns null.
+//! `envelope_preset` is an open string tag. [`KNOWN_ENVELOPE_PRESETS`] documents
+//! the reference tags; it is not a closed wire vocabulary. `v0.15.0` stays reserved.
 //!
 //! ## v0.14.5 — dynamics parameter vocabulary (clean cut)
-//! Readers accept `v0.14.5` / `0.14.5` only. Tables and columns match v0.14.4.
-//! `dynamics_models.params` keys are locked: positional `p1`..`pN`, dictionary
-//! names that do not collide with those keys, and `WTTQA1` breakpoints
-//! `pwr1`..`pwr4`. v0.14.4 files are rejected. `v0.15.0` stays reserved.
+//! Historical writer stamp. Current readers still accept it. Tables and columns
+//! match v0.14.4. `dynamics_models.params` keys are locked: positional `p1`..`pN`,
+//! dictionary names that do not collide with those keys, and `WTTQA1` breakpoints
+//! `pwr1`..`pwr4`. v0.14.4 files are rejected.
 //!
 //! ## v0.14.4 — converter ends, branch-end shunts, CLP ride-through
 //! Historical. Current readers reject this stamp. `dc_lines_2w` stays 15 columns.
@@ -138,17 +148,29 @@ use crate::shunt_control::shunt_control_fields;
 use crate::tap_control::tap_control_fields;
 
 /// Human-readable branding string embedded as file-level metadata.
-pub const BRANDING: &str = "Raptrix CIM-Arrow / Raptrix Power Interchange v0.14.5 - High-performance open CIM profile (CGMES 3.0+) by Raptrix Power. Copyright (c) 2026 Raptrix Power.";
+pub const BRANDING: &str = "Raptrix CIM-Arrow / Raptrix Power Interchange v0.14.6 - High-performance open CIM profile (CGMES 3.0+) by Raptrix Power. Copyright (c) 2026 Raptrix Power.";
 
 /// Canonical RPF format version tag embedded as file-level metadata.
-pub const RPF_VERSION: &str = "v0.14.5";
+pub const RPF_VERSION: &str = "v0.14.6";
 
 /// Supported RPF versions accepted by generic Arrow IPC readers.
 ///
-/// v0.14.5 is the only accepted stamp (`v0.14.5` and `0.14.5`). Every other
-/// stamp is rejected, including v0.14.4 files written before the dynamics
-/// vocabulary lock.
-pub const SUPPORTED_RPF_VERSIONS: &[&str] = &["v0.14.5", "0.14.5"];
+/// Writers emit `v0.14.6`. Readers also accept `v0.14.5` / `0.14.5` and pad the
+/// v0.14.6 computational-load columns null. Every older stamp is rejected,
+/// including v0.14.4 files written before the dynamics vocabulary lock.
+pub const SUPPORTED_RPF_VERSIONS: &[&str] = &["v0.14.6", "0.14.6", "v0.14.5", "0.14.5"];
+
+/// Documented `envelope_preset` reference tags.
+///
+/// These are screening lookup keys owned by consumers. The wire column is open
+/// `Utf8`: a custom tag is valid, and an unrecognized tag is a non-fatal warning
+/// in validators. No curve is embedded in the tag.
+pub const KNOWN_ENVELOPE_PRESETS: &[&str] = &[
+    "nerc_prc_029_2026",
+    "pjm_att_d2_2026",
+    "ercot_nogrr_282_2026",
+    "wecc_llb_2026",
+];
 
 /// Closed vocabulary for `voltage_transfer_curve.polarity`.
 pub const VOLTAGE_TRANSFER_POLARITIES: &[&str] = &["under", "over"];
@@ -1853,6 +1875,19 @@ pub fn computational_load_profiles_schema() -> Schema {
                 ride_through_requirement_struct_type(),
                 true,
             ),
+            // v0.14.6 trailing parametric screening fields. All nullable.
+            // Fractions are 0–1 shares of facility P, not the 0–100 it_load_percent scale.
+            Field::new("it_pe_fraction", DataType::Float64, true),
+            Field::new("cooling_fraction", DataType::Float64, true),
+            Field::new("cooling_trip_v_pu", DataType::Float64, true),
+            Field::new("multi_sag_count", DataType::UInt8, true),
+            Field::new("multi_sag_window_s", DataType::Float64, true),
+            // Open string tag. See KNOWN_ENVELOPE_PRESETS. No embedded curve.
+            Field::new("envelope_preset", DataType::Utf8, true),
+            // Unix seconds. Not an Arrow timestamp, so a missing value stays null
+            // without a timezone sentinel.
+            Field::new("model_verified_unix", DataType::Int64, true),
+            Field::new("qualified_change_pending", DataType::Boolean, true),
         ],
         schema_metadata(),
     )
@@ -2455,11 +2490,14 @@ mod tests {
             "optional extension tables must NOT appear in all_table_schemas()"
         );
 
-        assert_eq!(SUPPORTED_RPF_VERSIONS, &["v0.14.5", "0.14.5"]);
+        assert_eq!(
+            SUPPORTED_RPF_VERSIONS,
+            &["v0.14.6", "0.14.6", "v0.14.5", "0.14.5"]
+        );
         assert!(!SUPPORTED_RPF_VERSIONS.contains(&"v0.14.4"));
         assert!(!SUPPORTED_RPF_VERSIONS.contains(&"v0.14.3"));
         assert!(!SUPPORTED_RPF_VERSIONS.contains(&"v0.13.0"));
-        assert_eq!(RPF_VERSION, "v0.14.5");
+        assert_eq!(RPF_VERSION, "v0.14.6");
         assert_eq!(SCHEMA_VERSION, RPF_VERSION);
         assert_eq!(dc_lines_2w_schema().fields().len(), 15);
         assert_eq!(dc_converters_schema().fields().len(), 22);
@@ -2867,7 +2905,39 @@ mod tests {
         assert_eq!(names[ride_idx + 5], "protection_settings_provenance");
         assert_eq!(names[ride_idx + 6], "frequency_transfer_curve");
         assert_eq!(names[ride_idx + 7], "ride_through_requirement");
-        assert_eq!(cl.fields().len(), ride_idx + 8);
+        assert_eq!(names[ride_idx + 8], "it_pe_fraction");
+        assert_eq!(names[ride_idx + 9], "cooling_fraction");
+        assert_eq!(names[ride_idx + 10], "cooling_trip_v_pu");
+        assert_eq!(names[ride_idx + 11], "multi_sag_count");
+        assert_eq!(names[ride_idx + 12], "multi_sag_window_s");
+        assert_eq!(names[ride_idx + 13], "envelope_preset");
+        assert_eq!(names[ride_idx + 14], "model_verified_unix");
+        assert_eq!(names[ride_idx + 15], "qualified_change_pending");
+        assert_eq!(cl.fields().len(), ride_idx + 16);
+        for name in [
+            "it_pe_fraction",
+            "cooling_fraction",
+            "cooling_trip_v_pu",
+            "multi_sag_count",
+            "multi_sag_window_s",
+            "envelope_preset",
+            "model_verified_unix",
+            "qualified_change_pending",
+        ] {
+            assert!(
+                cl.field_with_name(name).unwrap().is_nullable(),
+                "{name} must be nullable"
+            );
+        }
+        assert_eq!(
+            super::KNOWN_ENVELOPE_PRESETS,
+            &[
+                "nerc_prc_029_2026",
+                "pjm_att_d2_2026",
+                "ercot_nogrr_282_2026",
+                "wecc_llb_2026",
+            ]
+        );
         assert!(matches!(
             cl.field_with_name("voltage_transfer_curve")
                 .unwrap()

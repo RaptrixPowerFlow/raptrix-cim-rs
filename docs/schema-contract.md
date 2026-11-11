@@ -3,13 +3,51 @@ Raptrix CIM-Arrow — High-performance open CIM profile by Raptrix Power
 Copyright (c) 2026 Raptrix Power
 -->
 
-# Schema Contract (Locked contract: v0.14.5 — CGMES 3.0+ Only)
+# Schema Contract (Locked contract: v0.14.6 — CGMES 3.0+ Only)
 
 This repository is the authoritative source of truth for the Raptrix Power Interchange (`.rpf`) wire contract used by CIM-first conversion pipelines.
 
-**v0.14.5** is the current contract. `SUPPORTED_RPF_VERSIONS` accepts **`v0.14.5` / `0.14.5` only**. Any other stamp, including v0.14.4, is rejected. Re-export. There is no key alias and no pad-forward. `v0.15.0` is reserved for the first supported product freeze.
+**v0.14.6** is the current contract. Writers emit `v0.14.6`. `SUPPORTED_RPF_VERSIONS` accepts **`v0.14.6` / `0.14.6` and `v0.14.5` / `0.14.5`**. A v0.14.5 file stays valid: the new computational-load columns pad null. Any older stamp, including v0.14.4, is rejected. `v0.15.0` is reserved for the first supported product freeze.
 
-See [dc-and-shunt-ends-0.14.4.md](dc-and-shunt-ends-0.14.4.md) for the column shape this stamp inherits. Switched-shunt control from v0.14.3 remains in force: do not implement Q-band / `discrete_reactive` in this revision, and do not conflate per-device `shunt_control_mode` with file-level `default_shunt_control_mode`.
+See [dc-and-shunt-ends-0.14.4.md](dc-and-shunt-ends-0.14.4.md) for the column shape v0.14.5 inherited. Switched-shunt control from v0.14.3 remains in force: do not implement Q-band / `discrete_reactive` in this revision, and do not conflate per-device `shunt_control_mode` with file-level `default_shunt_control_mode`.
+
+## Architectural boundary
+
+`.rpf` stores flat optional parameters. It does not store a ride-through state machine, a sag counter, an embedded preset curve, or a solver heuristic. Recovery algebra, fault-on voltage estimates, and secondary overvoltage flags are computed by the consumer (`raptrix-core`, Sentinel, Studio) from the solved positive-sequence AC case plus these fields.
+
+## v0.14.6
+
+Trailing nullable columns on optional `computational_load_profiles` only. The 18 canonical tables and every previously required column are unchanged.
+
+| Column | Type | Meaning |
+| --- | --- | --- |
+| `it_pe_fraction` | Float64, nullable | Share of facility active power that is IT or power electronics, in \[0, 1\]. Not the 0–100 `it_load_percent` scale. |
+| `cooling_fraction` | Float64, nullable | Share of facility active power that is cooling, in \[0, 1\]. When both fractions are set, their sum must be ≤ 1. |
+| `cooling_trip_v_pu` | Float64, nullable | Voltage, in pu, below which a compliant site excludes cooling from the 90% recovery target. Finite and in (0, 2\]. A documented deep-sag reference is 0.35 pu. The file does not apply the formula. |
+| `multi_sag_count` | UInt8, nullable | Stated number of voltage sags the facility survives inside `multi_sag_window_s`. Not a runtime counter. |
+| `multi_sag_window_s` | Float64, nullable | Window in seconds. Finite and ≥ 0. Must be > 0 when `multi_sag_count` is greater than 0. |
+| `envelope_preset` | Utf8, nullable | Open string tag. No curve is embedded. See the reference tags below. A custom tag is valid. |
+| `model_verified_unix` | Int64, nullable | Unix seconds when the model was verified. Must be ≥ 0 when set. |
+| `qualified_change_pending` | Boolean, nullable | True when a qualified change is pending and the site is not treated as verified. |
+
+### Reference `envelope_preset` tags
+
+`KNOWN_ENVELOPE_PRESETS` in `raptrix-cim-arrow/src/schema.rs` is the single list. Consumers copy it. It is not a closed wire enum. An unrecognized non-empty tag loads. Validators may warn. They must not reject the file.
+
+| Tag | Screening meaning owned by the consumer |
+| --- | --- |
+| `nerc_prc_029_2026` | NERC Project 2026-02 / 2026-03 (`PRC-029` / `CLO-001`) reference. Continuous band \[0.90, 1.10\] pu. |
+| `pjm_att_d2_2026` | PJM Manual 14D Attachment D-2 reference. Continuous band \[0.90, 1.10\] pu. Deep-sag cooling reference 0.35 pu. 90% recovery applies to the non-cooling share. |
+| `ercot_nogrr_282_2026` | ERCOT NOGRR 282 reference. Continuous band \[0.90, 1.10\] pu. Deep-sag cooling reference 0.35 pu. Multi-sag statement is checked, not simulated. |
+| `wecc_llb_2026` | WECC large-load baseline reference. Continuous band \[0.90, 1.10\] pu. |
+
+Consumer recovery, when a site is compliant (`qualified_change_pending` is not true) and the checked voltage is below `cooling_trip_v_pu`:
+
+`P_post_recovery = 0.90 * P_0 * (1 - cooling_fraction)`
+
+That formula is not evaluated by this crate.
+
+RPF computational load profiles already support structured voltage and frequency transfer curves, reconnection parameters, and common-mode grouping for N-1/N-2 and cluster-trip screening on live cases. The additive fields in this schema version tighten alignment with emerging NERC CLO modeling data (IT/PE fraction, verification metadata) and regional ride-through envelopes (PJM, ERCOT cooling carve-outs, multi-sag limits). This enables efficient positive-sequence AC contingency screening of initial cluster trips and secondary overvoltage cascades—such as the July 22, 2026 Northern Virginia pattern—without requiring full electromagnetic-transient studies for every operating point.
 
 ## v0.14.5
 
@@ -379,7 +417,7 @@ The solver (`raptrix-core`) holds a **projection** of an `.rpf` — only the ele
 - Breaking file-format changes (required column rename/removal/reorder, required table rename/removal/reorder, type change for required fields) require a MAJOR contract bump.
 - Additive changes (new optional columns, new optional tables, new optional metadata keys) require at least a MINOR bump.
 - PATCH bumps keep the same tables and columns. That includes a locked `params` vocabulary change that makes the previous stamp unsafe. The previous stamp is not retained.
-- The v0.13.1 computational-load columns were a one-release stamp. Current readers accept `v0.14.5` / `0.14.5` only. `v0.15.0` is the first supported product freeze.
+- The v0.13.1 computational-load columns were a one-release stamp. Current readers accept `v0.14.6` / `0.14.6` and `v0.14.5` / `0.14.5`. `v0.15.0` is the first supported product freeze.
 
 ## 0.9.3 Nominal-kV Guidance
 
@@ -396,8 +434,8 @@ Every `.rpf` file must include:
 
 Current locked values:
 
-- `raptrix.version = v0.14.5` (writers). Readers accept `v0.14.5` / `0.14.5` only.
-- `raptrix.branding = Raptrix CIM-Arrow / Raptrix Power Interchange v0.14.5 - High-performance open CIM profile (CGMES 3.0+) by Raptrix Power. Copyright (c) 2026 Raptrix Power.`
+- `raptrix.version = v0.14.6` (writers). Readers accept `v0.14.6` / `0.14.6` and `v0.14.5` / `0.14.5`.
+- `raptrix.branding = Raptrix CIM-Arrow / Raptrix Power Interchange v0.14.6 - High-performance open CIM profile (CGMES 3.0+) by Raptrix Power. Copyright (c) 2026 Raptrix Power.`
 - `rpf.case_fingerprint = <required deterministic case identity fingerprint>`
 - `rpf.validation_mode = topology_only | solved_ready`
 - `rpf.case_mode = flat_start_planning | warm_start_planning | solved_snapshot | hour_ahead_advisory` (v0.8.4+, required; `hour_ahead_advisory` added in v0.9.0)

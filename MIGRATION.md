@@ -4,9 +4,40 @@ Raptrix CIM-Arrow — High-performance open CIM profile by Raptrix Power
 
 Copyright (c) 2026 Raptrix Power
 
-## v0.14.5 (readers accept only this stamp)
+## v0.14.6 (writers emit this stamp; readers also accept v0.14.5)
 
-Writers emit `v0.14.5`. `SUPPORTED_RPF_VERSIONS` is `v0.14.5` and `0.14.5` only. Re-emit any older file, including v0.14.4, before reading it with this crate. There is no key alias. `v0.15.0` is reserved for the first supported product freeze.
+Writers emit `v0.14.6`. `SUPPORTED_RPF_VERSIONS` is `v0.14.6`, `0.14.6`, `v0.14.5`, and `0.14.5`. A v0.14.5 file does not need re-export. The reader pads eight trailing `computational_load_profiles` columns as null. v0.14.4 and older stamps stay rejected. `v0.15.0` stays reserved.
+
+### What changed
+
+| Area | Action |
+| --- | --- |
+| Version gate | Accept `v0.14.6` / `0.14.6` and `v0.14.5` / `0.14.5` |
+| Tables | The 18 canonical tables are unchanged |
+| `computational_load_profiles` | Trailing nullable `it_pe_fraction`, `cooling_fraction`, `cooling_trip_v_pu`, `multi_sag_count`, `multi_sag_window_s`, `envelope_preset`, `model_verified_unix`, `qualified_change_pending` |
+| `envelope_preset` | Open string. Reference tags are `nerc_prc_029_2026`, `pjm_att_d2_2026`, `ercot_nogrr_282_2026`, `wecc_llb_2026`. A custom tag loads. An unrecognized tag is a non-fatal warning in the validator, not a wire rejection |
+| Solver math | Not in the file. Consumers compute cooling carve-out recovery and secondary overvoltage flags |
+
+### Why
+
+The columns carry NERC Project 2026-02 / 2026-03 (`CLO-001`) composition and verification data, plus the PJM Attachment D-2 and ERCOT NOGRR 282 parameters a positive-sequence screen needs: IT/PE fraction, cooling fraction, deep-sag cooling trip voltage, multi-sag count and window, a named envelope tag, and verification time. The interchange stays parametric. Recovery algebra and cascade flagging stay in `raptrix-core` and Sentinel.
+
+### Architectural boundary
+
+`.rpf` does not store a state machine, a live sag counter, an embedded preset curve, or a solver heuristic. A consumer may apply `P_post_recovery = 0.90 * P_0 * (1 - cooling_fraction)` when the site is compliant and voltage is below `cooling_trip_v_pu`. A documented deep-sag reference for that check is 0.35 pu. The file only stores the inputs.
+
+### Reader notes
+
+1. Accept `v0.14.6` and `v0.14.5`.
+2. Treat a missing trailing column as null.
+3. Do not reject an unknown `envelope_preset` string. Warn, and skip preset-band checks.
+4. Do not put the recovery formula or the overvoltage scan in a converter.
+
+RPF computational load profiles already support structured voltage and frequency transfer curves, reconnection parameters, and common-mode grouping for N-1/N-2 and cluster-trip screening on live cases. The additive fields in this schema version tighten alignment with emerging NERC CLO modeling data (IT/PE fraction, verification metadata) and regional ride-through envelopes (PJM, ERCOT cooling carve-outs, multi-sag limits). This enables efficient positive-sequence AC contingency screening of initial cluster trips and secondary overvoltage cascades—such as the July 22, 2026 Northern Virginia pattern—without requiring full electromagnetic-transient studies for every operating point.
+
+## v0.14.5 (still readable; writers no longer emit this stamp)
+
+Writers of crate 0.7.6 emitted `v0.14.5`. Current readers still accept it and pad the v0.14.6 columns null. Re-emit any older file, including v0.14.4, before reading it with this crate. There is no key alias. `v0.15.0` is reserved for the first supported product freeze.
 
 | Area | What changed |
 | --- | --- |

@@ -353,6 +353,11 @@ pub fn run_enhance(
         if key.starts_with("rpf.rows.") {
             continue;
         }
+        // The output is a current-schema file. Keep the input's case metadata,
+        // but do not preserve an older raptrix.version / branding stamp.
+        if key == "raptrix.version" || key == "rpf_version" || key == "raptrix.branding" {
+            continue;
+        }
         additional_root_metadata.insert(key.clone(), value.clone());
     }
 
@@ -537,6 +542,22 @@ struct ComputationalLoadProfileSpec {
     frequency_transfer_curve: Option<Vec<FrequencyTransferCurveStageSpec>>,
     #[serde(default)]
     ride_through_requirement: Option<RideThroughRequirementSpec>,
+    #[serde(default)]
+    it_pe_fraction: Option<f64>,
+    #[serde(default)]
+    cooling_fraction: Option<f64>,
+    #[serde(default)]
+    cooling_trip_v_pu: Option<f64>,
+    #[serde(default)]
+    multi_sag_count: Option<u8>,
+    #[serde(default)]
+    multi_sag_window_s: Option<f64>,
+    #[serde(default)]
+    envelope_preset: Option<String>,
+    #[serde(default)]
+    model_verified_unix: Option<i64>,
+    #[serde(default)]
+    qualified_change_pending: Option<bool>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1296,6 +1317,14 @@ fn clp_spec_to_row(spec: ComputationalLoadProfileSpec) -> ComputationalLoadProfi
                         .collect()
                 }),
             }),
+        it_pe_fraction: spec.it_pe_fraction,
+        cooling_fraction: spec.cooling_fraction,
+        cooling_trip_v_pu: spec.cooling_trip_v_pu,
+        multi_sag_count: spec.multi_sag_count,
+        multi_sag_window_s: spec.multi_sag_window_s,
+        envelope_preset: spec.envelope_preset,
+        model_verified_unix: spec.model_verified_unix,
+        qualified_change_pending: spec.qualified_change_pending,
     }
 }
 
@@ -1443,6 +1472,45 @@ mod tests {
             .get(TABLE_COMPUTATIONAL_LOAD_PROFILES)
             .expect("clp present");
         assert_eq!(clp.num_rows(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn enhance_accepts_v0146_screening_fields() -> Result<()> {
+        let base = unique_temp_path("base_v0146");
+        let out = unique_temp_path("out_v0146");
+        write_minimal_base_rpf(&base)?;
+        let spec_path = unique_temp_path("spec_v0146").with_extension("json");
+        fs::write(
+            &spec_path,
+            r#"{
+                "computational_load_profiles": [
+                    {
+                        "bus_id": 7,
+                        "it_pe_fraction": 0.72,
+                        "cooling_fraction": 0.22,
+                        "cooling_trip_v_pu": 0.35,
+                        "multi_sag_count": 2,
+                        "multi_sag_window_s": 10.0,
+                        "envelope_preset": "ercot_nogrr_282_2026",
+                        "model_verified_unix": 1793491200,
+                        "qualified_change_pending": false
+                    }
+                ]
+            }"#,
+        )?;
+        let summary = run_enhance(&base, &spec_path, &out)?;
+        assert_eq!(summary.computational_load_profiles_rows, 1);
+        let tables: HashMap<String, RecordBatch> = read_rpf_tables(&out)?.into_iter().collect();
+        let clp = tables
+            .get(TABLE_COMPUTATIONAL_LOAD_PROFILES)
+            .expect("clp present");
+        let preset = clp
+            .column(clp.schema().index_of("envelope_preset")?)
+            .as_any()
+            .downcast_ref::<arrow::array::StringArray>()
+            .expect("envelope_preset");
+        assert_eq!(preset.value(0), "ercot_nogrr_282_2026");
         Ok(())
     }
 

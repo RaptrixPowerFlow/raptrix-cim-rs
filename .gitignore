@@ -3,9 +3,8 @@
 Cargo.lock
 *.rs.bk
 
-# Generated Parquet outputs stay out of source control by default.
+# This repo does not emit Parquet. Ignore a stray dump if one appears.
 *.parquet
-!tests/data/fixtures/*.parquet
 *.rpf
 
 # Large or machine-local model datasets are kept outside the repo.

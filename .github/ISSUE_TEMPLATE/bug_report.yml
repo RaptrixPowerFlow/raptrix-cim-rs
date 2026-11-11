@@ -1,5 +1,5 @@
 name: Bug report
-description: Report a defect in parsing, mapping, schema, or Parquet output.
+description: Report a defect in parsing, mapping, schema, or RPF Arrow IPC output.
 title: "bug: "
 labels:
   - bug

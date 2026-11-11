@@ -1,18 +1,8 @@
 use std::fs::File;
 use std::io::BufReader;
 use std::path::PathBuf;
-use std::sync::Arc;
 
 use anyhow::{Context, Result};
-use arrow::array::{
-    ArrayRef, BooleanArray, Float64Array, Int32Array, StringDictionaryBuilder, new_null_array,
-};
-use arrow::datatypes::{Int32Type, UInt32Type};
-use arrow::record_batch::RecordBatch;
-use parquet::arrow::ArrowWriter;
-use parquet::file::metadata::KeyValue;
-use parquet::file::properties::WriterProperties;
-use raptrix_cim_rs::arrow_schema::{BRANDING, SCHEMA_VERSION, branch_schema};
 use raptrix_cim_rs::models::base::IdentifiedObject;
 use raptrix_cim_rs::parser;
 use raptrix_cim_rs::rpf_writer::{
@@ -24,7 +14,6 @@ use raptrix_cim_rs::test_utils::get_external_cgmes_path;
 #[test]
 #[ignore = "requires RAPTRIX_TEST_DATA_ROOT pointing at the CGMES v3.0 data root"]
 fn parse_smallgrid_eq_aclinesegment() -> Result<()> {
-    // Now produces real Arrow output from live CGMES data.
     let Some(path) = get_external_cgmes_path("SmallGrid", "EQ") else {
         println!("Skipping: RAPTRIX_TEST_DATA_ROOT is not set.");
         return Ok(());
@@ -70,125 +59,6 @@ fn parse_smallgrid_eq_aclinesegment() -> Result<()> {
     assert!(
         !branch_rows.is_empty(),
         "expected at least one ACLineSegment with terminal endpoint data"
-    );
-
-    // Convert mapped branch rows into the Arrow branch schema columns.
-    let from_bus: Vec<i32> = branch_rows.iter().map(|row| row.from_bus_id).collect();
-    let to_bus: Vec<i32> = branch_rows.iter().map(|row| row.to_bus_id).collect();
-    let branch_id: Vec<i32> = (1..=branch_rows.len() as i32).collect();
-    let r: Vec<f64> = branch_rows.iter().map(|row| row.r).collect();
-    let x: Vec<f64> = branch_rows.iter().map(|row| row.x).collect();
-    let b_shunt: Vec<f64> = branch_rows.iter().map(|row| row.b_shunt).collect();
-    let tap: Vec<f64> = vec![1.0; branch_rows.len()];
-    let phase: Vec<f64> = vec![0.0; branch_rows.len()];
-    let rate_a: Vec<f64> = vec![250.0; branch_rows.len()];
-    let rate_b: Vec<f64> = vec![250.0; branch_rows.len()];
-    let rate_c: Vec<f64> = vec![250.0; branch_rows.len()];
-    let status: Vec<bool> = vec![true; branch_rows.len()];
-    let from_nominal_kv = vec![None::<f64>; branch_rows.len()];
-    let to_nominal_kv = vec![None::<f64>; branch_rows.len()];
-
-    let mut ckt = StringDictionaryBuilder::<Int32Type>::new();
-    let mut name = StringDictionaryBuilder::<UInt32Type>::new();
-    for row in &branch_rows {
-        ckt.append("1")?;
-        name.append(row.line_mrid.as_str())?;
-    }
-
-    let columns: Vec<ArrayRef> = vec![
-        Arc::new(Int32Array::from(branch_id)) as ArrayRef,
-        Arc::new(Int32Array::from(from_bus)) as ArrayRef,
-        Arc::new(Int32Array::from(to_bus)) as ArrayRef,
-        Arc::new(ckt.finish()) as ArrayRef,
-        Arc::new(Float64Array::from(r)) as ArrayRef,
-        Arc::new(Float64Array::from(x)) as ArrayRef,
-        Arc::new(Float64Array::from(b_shunt)) as ArrayRef,
-        Arc::new(Float64Array::from(tap)) as ArrayRef,
-        Arc::new(Float64Array::from(phase)) as ArrayRef,
-        Arc::new(Float64Array::from(rate_a)) as ArrayRef,
-        Arc::new(Float64Array::from(rate_b)) as ArrayRef,
-        Arc::new(Float64Array::from(rate_c)) as ArrayRef,
-        Arc::new(BooleanArray::from(status)) as ArrayRef,
-        new_null_array(
-            &branch_schema().field(13).data_type().clone(),
-            branch_rows.len(),
-        ),
-        Arc::new(name.finish()) as ArrayRef,
-        Arc::new(Float64Array::from(from_nominal_kv)) as ArrayRef,
-        Arc::new(Float64Array::from(to_nominal_kv)) as ArrayRef,
-        new_null_array(
-            &branch_schema().field(17).data_type().clone(),
-            branch_rows.len(),
-        ),
-        new_null_array(
-            &branch_schema().field(18).data_type().clone(),
-            branch_rows.len(),
-        ),
-        new_null_array(
-            &branch_schema().field(19).data_type().clone(),
-            branch_rows.len(),
-        ),
-        new_null_array(
-            &branch_schema().field(20).data_type().clone(),
-            branch_rows.len(),
-        ),
-        new_null_array(
-            &branch_schema().field(21).data_type().clone(),
-            branch_rows.len(),
-        ),
-        new_null_array(
-            &branch_schema().field(22).data_type().clone(),
-            branch_rows.len(),
-        ),
-        new_null_array(
-            &branch_schema().field(23).data_type().clone(),
-            branch_rows.len(),
-        ),
-        new_null_array(
-            &branch_schema().field(24).data_type().clone(),
-            branch_rows.len(),
-        ),
-        new_null_array(
-            &branch_schema().field(25).data_type().clone(),
-            branch_rows.len(),
-        ),
-        new_null_array(
-            &branch_schema().field(26).data_type().clone(),
-            branch_rows.len(),
-        ),
-    ];
-
-    let schema = Arc::new(branch_schema());
-    let batch = RecordBatch::try_new(Arc::clone(&schema), columns)?;
-
-    // Reuse the Raptrix file-level metadata so downstream readers can see the
-    // branding and schema version in the Parquet footer.
-    let props = WriterProperties::builder()
-        .set_key_value_metadata(Some(vec![
-            KeyValue {
-                key: "raptrix.branding".to_string(),
-                value: Some(BRANDING.to_string()),
-            },
-            KeyValue {
-                key: "raptrix.version".to_string(),
-                value: Some(SCHEMA_VERSION.to_string()),
-            },
-        ]))
-        .build();
-
-    let output_path = "smallgrid_branches.parquet";
-    let output = File::create(output_path)?;
-    let mut writer = ArrowWriter::try_new(output, Arc::clone(&schema), Some(props))?;
-    writer.write(&batch)?;
-    writer.close()?;
-
-    println!(
-        "✅ Wrote {} branches to smallgrid_branches.parquet",
-        branch_rows.len()
-    );
-    println!(
-        "   File size: {} bytes",
-        std::fs::metadata(output_path)?.len()
     );
 
     Ok(())

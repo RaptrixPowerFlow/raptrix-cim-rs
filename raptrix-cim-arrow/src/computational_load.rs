@@ -9,16 +9,17 @@ use std::sync::Arc;
 
 use anyhow::{Context, Result, bail};
 use arrow::array::{
-    Array, ArrayRef, BooleanArray, BooleanBuilder, Float32Array, Float32Builder, Float64Builder,
-    Int32Array, Int32Builder, ListBuilder, MapBuilder, MapFieldNames, RecordBatch, StringArray,
-    StringBuilder, StringDictionaryBuilder, StructBuilder, TimestampMicrosecondBuilder,
+    Array, ArrayRef, BooleanArray, BooleanBuilder, Float32Array, Float32Builder, Float64Array,
+    Float64Builder, Int32Array, Int32Builder, Int64Array, Int64Builder, ListBuilder, MapBuilder,
+    MapFieldNames, RecordBatch, StringArray, StringBuilder, StringDictionaryBuilder, StructBuilder,
+    TimestampMicrosecondBuilder, UInt8Array, UInt8Builder,
 };
 use arrow::datatypes::{DataType, Field, Int32Type, TimeUnit};
 
 use crate::schema::{
-    METADATA_KEY_COMPUTATIONAL_LOAD_MODE, PROTECTION_SETTINGS_SOURCES, VOLTAGE_MEASUREMENT_BASES,
-    VOLTAGE_MEASUREMENT_LOCATIONS, VOLTAGE_TRANSFER_ACTIONS, VOLTAGE_TRANSFER_LOAD_CLASSES,
-    VOLTAGE_TRANSFER_POLARITIES, buildout_schedule_element_fields,
+    KNOWN_ENVELOPE_PRESETS, METADATA_KEY_COMPUTATIONAL_LOAD_MODE, PROTECTION_SETTINGS_SOURCES,
+    VOLTAGE_MEASUREMENT_BASES, VOLTAGE_MEASUREMENT_LOCATIONS, VOLTAGE_TRANSFER_ACTIONS,
+    VOLTAGE_TRANSFER_LOAD_CLASSES, VOLTAGE_TRANSFER_POLARITIES, buildout_schedule_element_fields,
     computational_load_profiles_schema, disturbance_counter_struct_fields,
     frequency_transfer_curve_element_fields, protection_settings_provenance_struct_fields,
     reconnection_params_struct_fields, ride_through_frequency_band_fields,
@@ -29,6 +30,13 @@ use crate::schema::{
 
 /// Closed facility_class vocabulary (v0.13.0).
 pub const FACILITY_CLASSES: &[&str] = &["cloud_storage", "ai_hpc", "crypto", "mixed", "other"];
+
+/// True when `tag` is one of the documented reference presets.
+///
+/// A false result is not a wire error. Custom tags remain valid.
+pub fn is_known_envelope_preset(tag: &str) -> bool {
+    KNOWN_ENVELOPE_PRESETS.iter().any(|preset| *preset == tag)
+}
 
 #[derive(Debug, Clone, Default)]
 pub struct SeasonalEnvelopeEntry {
@@ -168,6 +176,22 @@ pub struct ComputationalLoadProfileRow {
     pub protection_settings_provenance: Option<ProtectionSettingsProvenance>,
     pub frequency_transfer_curve: Option<Vec<FrequencyTransferCurveStage>>,
     pub ride_through_requirement: Option<RideThroughRequirement>,
+    /// Share of facility P that is IT or power-electronics load, in \[0, 1\].
+    pub it_pe_fraction: Option<f64>,
+    /// Share of facility P that is cooling, in \[0, 1\].
+    pub cooling_fraction: Option<f64>,
+    /// Deep-sag voltage, in pu, below which cooling is excluded from the recovery target.
+    pub cooling_trip_v_pu: Option<f64>,
+    /// Number of voltage sags the facility is stated to survive. Not a runtime counter.
+    pub multi_sag_count: Option<u8>,
+    /// Window, in seconds, for the multi-sag statement.
+    pub multi_sag_window_s: Option<f64>,
+    /// Open preset tag. See [`KNOWN_ENVELOPE_PRESETS`]. No curve is stored here.
+    pub envelope_preset: Option<String>,
+    /// Unix seconds when the model was last verified.
+    pub model_verified_unix: Option<i64>,
+    /// True when a qualified change is pending and the site is not treated as verified.
+    pub qualified_change_pending: Option<bool>,
 }
 
 /// Canonical stage order: under by ascending v_pu, then over by descending v_pu;
@@ -236,6 +260,27 @@ fn map_field_names() -> MapFieldNames {
 }
 
 fn append_optional_f32(builder: &mut Float32Builder, value: Option<f32>) {
+    match value {
+        Some(v) => builder.append_value(v),
+        None => builder.append_null(),
+    }
+}
+
+fn append_optional_f64(builder: &mut Float64Builder, value: Option<f64>) {
+    match value {
+        Some(v) => builder.append_value(v),
+        None => builder.append_null(),
+    }
+}
+
+fn append_optional_u8(builder: &mut UInt8Builder, value: Option<u8>) {
+    match value {
+        Some(v) => builder.append_value(v),
+        None => builder.append_null(),
+    }
+}
+
+fn append_optional_i64(builder: &mut Int64Builder, value: Option<i64>) {
     match value {
         Some(v) => builder.append_value(v),
         None => builder.append_null(),
@@ -525,6 +570,14 @@ pub fn build_computational_load_profiles_batch(
         StructBuilder::from_fields(voltage_measurement_struct_fields(), n);
     let mut provenance =
         StructBuilder::from_fields(protection_settings_provenance_struct_fields(), n);
+    let mut it_pe_fraction = Float64Builder::with_capacity(n);
+    let mut cooling_fraction = Float64Builder::with_capacity(n);
+    let mut cooling_trip_v_pu = Float64Builder::with_capacity(n);
+    let mut multi_sag_count = UInt8Builder::with_capacity(n);
+    let mut multi_sag_window_s = Float64Builder::with_capacity(n);
+    let mut envelope_preset = StringBuilder::with_capacity(n, n * 24);
+    let mut model_verified_unix = Int64Builder::with_capacity(n);
+    let mut qualified_change_pending = BooleanBuilder::with_capacity(n);
 
     for row in rows {
         append_optional_i32(&mut bus_id, row.bus_id);
@@ -843,6 +896,15 @@ pub fn build_computational_load_profiles_batch(
                 requirement_present.push(true);
             }
         }
+
+        append_optional_f64(&mut it_pe_fraction, row.it_pe_fraction);
+        append_optional_f64(&mut cooling_fraction, row.cooling_fraction);
+        append_optional_f64(&mut cooling_trip_v_pu, row.cooling_trip_v_pu);
+        append_optional_u8(&mut multi_sag_count, row.multi_sag_count);
+        append_optional_f64(&mut multi_sag_window_s, row.multi_sag_window_s);
+        append_optional_utf8(&mut envelope_preset, row.envelope_preset.as_deref());
+        append_optional_i64(&mut model_verified_unix, row.model_verified_unix);
+        append_optional_bool(&mut qualified_change_pending, row.qualified_change_pending);
     }
 
     // Rebuild timestamp column with timezone if StructBuilder did not attach it.
@@ -890,6 +952,14 @@ pub fn build_computational_load_profiles_batch(
                 frequency_bands,
                 &requirement_present,
             )?),
+            Arc::new(it_pe_fraction.finish()),
+            Arc::new(cooling_fraction.finish()),
+            Arc::new(cooling_trip_v_pu.finish()),
+            Arc::new(multi_sag_count.finish()),
+            Arc::new(multi_sag_window_s.finish()),
+            Arc::new(envelope_preset.finish()),
+            Arc::new(model_verified_unix.finish()),
+            Arc::new(qualified_change_pending.finish()),
         ],
     )
     .context("building computational_load_profiles batch")
@@ -1091,11 +1161,14 @@ pub fn validate_computational_load_profiles_batch(
     mode: Option<bool>,
 ) -> Result<()> {
     let schema = computational_load_profiles_schema();
-    if batch.schema().fields().len() != schema.fields().len() {
+    let expected_len = schema.fields().len();
+    let actual_len = batch.schema().fields().len();
+    // v0.14.5 files and in-memory batches omit the eight trailing v0.14.6 columns.
+    // read_rpf_tables pads those columns null before most callers see the batch.
+    if actual_len != expected_len && actual_len != expected_len.saturating_sub(8) {
         bail!(
-            "computational_load_profiles: expected {} columns, got {}",
-            schema.fields().len(),
-            batch.schema().fields().len()
+            "computational_load_profiles: expected {expected_len} columns (or {}), got {actual_len}",
+            expected_len.saturating_sub(8)
         );
     }
 
@@ -1196,6 +1269,7 @@ pub fn validate_computational_load_profiles_batch(
         validate_voltage_measurement_column(batch, row)?;
         validate_provenance_column(batch, row)?;
         validate_ride_through_requirement_column(batch, row)?;
+        validate_v0146_screening_columns(batch, row)?;
     }
 
     Ok(())
@@ -1572,6 +1646,121 @@ fn validate_voltage_measurement_column(batch: &RecordBatch, row: usize) -> Resul
     Ok(())
 }
 
+fn f64_at(col: &ArrayRef, row: usize) -> Option<f64> {
+    if col.is_null(row) {
+        return None;
+    }
+    col.as_any()
+        .downcast_ref::<Float64Array>()
+        .map(|a| a.value(row))
+}
+
+fn u8_at(col: &ArrayRef, row: usize) -> Option<u8> {
+    if col.is_null(row) {
+        return None;
+    }
+    col.as_any()
+        .downcast_ref::<UInt8Array>()
+        .map(|a| a.value(row))
+}
+
+fn i64_at(col: &ArrayRef, row: usize) -> Option<i64> {
+    if col.is_null(row) {
+        return None;
+    }
+    col.as_any()
+        .downcast_ref::<Int64Array>()
+        .map(|a| a.value(row))
+}
+
+fn utf8_at(col: &ArrayRef, row: usize) -> Option<String> {
+    if col.is_null(row) {
+        return None;
+    }
+    col.as_any()
+        .downcast_ref::<StringArray>()
+        .map(|a| a.value(row).to_string())
+}
+
+fn validate_v0146_screening_columns(batch: &RecordBatch, row: usize) -> Result<()> {
+    let it_pe = batch
+        .column_by_name("it_pe_fraction")
+        .and_then(|col| f64_at(col, row));
+    let cooling = batch
+        .column_by_name("cooling_fraction")
+        .and_then(|col| f64_at(col, row));
+    if let Some(value) = it_pe {
+        if !value.is_finite() || !(0.0..=1.0).contains(&value) {
+            bail!(
+                "computational_load_profiles row {row}: it_pe_fraction must be finite and in [0, 1]"
+            );
+        }
+    }
+    if let Some(value) = cooling {
+        if !value.is_finite() || !(0.0..=1.0).contains(&value) {
+            bail!(
+                "computational_load_profiles row {row}: cooling_fraction must be finite and in [0, 1]"
+            );
+        }
+    }
+    if let (Some(it), Some(cool)) = (it_pe, cooling) {
+        if it + cool > 1.0 + 1e-6 {
+            bail!(
+                "computational_load_profiles row {row}: it_pe_fraction + cooling_fraction must be <= 1"
+            );
+        }
+    }
+    if let Some(col) = batch.column_by_name("cooling_trip_v_pu") {
+        if let Some(value) = f64_at(col, row) {
+            if !value.is_finite() || !(value > 0.0 && value <= 2.0) {
+                bail!(
+                    "computational_load_profiles row {row}: cooling_trip_v_pu must be finite and in (0, 2]"
+                );
+            }
+        }
+    }
+    let sag_count = batch
+        .column_by_name("multi_sag_count")
+        .and_then(|col| u8_at(col, row));
+    if let Some(col) = batch.column_by_name("multi_sag_window_s") {
+        if let Some(value) = f64_at(col, row) {
+            if !value.is_finite() || value < 0.0 {
+                bail!(
+                    "computational_load_profiles row {row}: multi_sag_window_s must be finite and >= 0"
+                );
+            }
+            if sag_count.unwrap_or(0) > 0 && value <= 0.0 {
+                bail!(
+                    "computational_load_profiles row {row}: multi_sag_window_s must be > 0 when multi_sag_count is set"
+                );
+            }
+        } else if sag_count.unwrap_or(0) > 0 {
+            bail!(
+                "computational_load_profiles row {row}: multi_sag_window_s must be > 0 when multi_sag_count is set"
+            );
+        }
+    }
+    if let Some(col) = batch.column_by_name("envelope_preset") {
+        if let Some(value) = utf8_at(col, row) {
+            let trimmed = value.trim();
+            if trimmed.is_empty() || trimmed != value || value.chars().any(|ch| ch.is_whitespace())
+            {
+                bail!(
+                    "computational_load_profiles row {row}: envelope_preset must be a non-empty identifier"
+                );
+            }
+        }
+    }
+    if let Some(col) = batch.column_by_name("model_verified_unix") {
+        if let Some(value) = i64_at(col, row) {
+            if value < 0 {
+                bail!("computational_load_profiles row {row}: model_verified_unix must be >= 0");
+            }
+        }
+    }
+    Ok(())
+}
+
 fn validate_provenance_column(batch: &RecordBatch, row: usize) -> Result<()> {
     let col = batch
         .column_by_name("protection_settings_provenance")
@@ -1822,6 +2011,95 @@ mod tests {
             .downcast_ref::<BooleanArray>()
             .unwrap();
         assert!(arr.is_null(0));
+        Ok(())
+    }
+
+    #[test]
+    fn v0146_screening_fields_round_trip_values() -> Result<()> {
+        let row = ComputationalLoadProfileRow {
+            bus_id: Some(42),
+            it_pe_fraction: Some(0.72),
+            cooling_fraction: Some(0.22),
+            cooling_trip_v_pu: Some(0.35),
+            multi_sag_count: Some(2),
+            multi_sag_window_s: Some(10.0),
+            envelope_preset: Some("ercot_nogrr_282_2026".into()),
+            model_verified_unix: Some(1_793_491_200),
+            qualified_change_pending: Some(false),
+            ..Default::default()
+        };
+        let batch = build_computational_load_profiles_batch(&[row])?;
+        validate_computational_load_profiles_batch(&batch, Some(true))?;
+        assert!(is_known_envelope_preset("ercot_nogrr_282_2026"));
+        assert!(!is_known_envelope_preset("utility_internal"));
+        let preset = batch
+            .column_by_name("envelope_preset")
+            .unwrap()
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .unwrap();
+        assert_eq!(preset.value(0), "ercot_nogrr_282_2026");
+        let trip = batch
+            .column_by_name("cooling_trip_v_pu")
+            .unwrap()
+            .as_any()
+            .downcast_ref::<Float64Array>()
+            .unwrap();
+        assert!((trip.value(0) - 0.35).abs() < 1e-12);
+        Ok(())
+    }
+
+    #[test]
+    fn v0146_screening_fields_reject_out_of_range() {
+        let cases = [
+            ComputationalLoadProfileRow {
+                bus_id: Some(1),
+                it_pe_fraction: Some(1.2),
+                ..Default::default()
+            },
+            ComputationalLoadProfileRow {
+                bus_id: Some(1),
+                it_pe_fraction: Some(0.8),
+                cooling_fraction: Some(0.3),
+                ..Default::default()
+            },
+            ComputationalLoadProfileRow {
+                bus_id: Some(1),
+                cooling_trip_v_pu: Some(0.0),
+                ..Default::default()
+            },
+            ComputationalLoadProfileRow {
+                bus_id: Some(1),
+                multi_sag_count: Some(2),
+                multi_sag_window_s: Some(0.0),
+                ..Default::default()
+            },
+            ComputationalLoadProfileRow {
+                bus_id: Some(1),
+                envelope_preset: Some("  ".into()),
+                ..Default::default()
+            },
+            ComputationalLoadProfileRow {
+                bus_id: Some(1),
+                model_verified_unix: Some(-1),
+                ..Default::default()
+            },
+        ];
+        for row in cases {
+            let batch = build_computational_load_profiles_batch(&[row]).unwrap();
+            assert!(validate_computational_load_profiles_batch(&batch, Some(true)).is_err());
+        }
+    }
+
+    #[test]
+    fn custom_envelope_preset_is_structurally_valid() -> Result<()> {
+        let row = ComputationalLoadProfileRow {
+            bus_id: Some(1),
+            envelope_preset: Some("utility_internal_v3".into()),
+            ..Default::default()
+        };
+        let batch = build_computational_load_profiles_batch(&[row])?;
+        validate_computational_load_profiles_batch(&batch, Some(true))?;
         Ok(())
     }
 }

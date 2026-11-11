@@ -50,8 +50,8 @@ pub use computational_load::{
     RideThroughFrequencyBand, RideThroughRequirement, RideThroughVoltageBand,
     SeasonalEnvelopeEntry, VoltageMeasurement, VoltageTransferCurveStage,
     build_computational_load_profiles_batch, canonicalize_frequency_transfer_curve,
-    canonicalize_voltage_transfer_curve, patch_metadata_computational_load_mode,
-    validate_computational_load_profiles_batch,
+    canonicalize_voltage_transfer_curve, is_known_envelope_preset,
+    patch_metadata_computational_load_mode, validate_computational_load_profiles_batch,
 };
 pub use contingencies::{
     ContingencyElementRow, ContingencyFkContext, ContingencyRow, KNOWN_ELEMENT_TYPES,

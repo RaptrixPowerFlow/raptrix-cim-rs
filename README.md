@@ -115,7 +115,7 @@ Profiles beyond EQ are optional — any subset can be provided and missing profi
 | Connectivity detail | `--connectivity-detail` | Granular ConnectivityNode bus mapping; emits optional `connectivity_groups` table |
 | Node-breaker | `--connectivity-detail --node-breaker` | Adds switch-topology detail tables for operational and viewer workflows |
 
-### Output tables (schema contract v0.14.5)
+### Output tables (schema contract v0.14.6)
 
 **18 canonical tables (always emitted):** `metadata`, `buses`, `branches`, `multi_section_lines`, `dc_lines_2w`, `generators`, `loads`, `fixed_shunts`, `switched_shunts`, `switched_shunt_banks`, `transformers_2w`, `transformers_3w`, `areas`, `zones`, `owners`, `contingencies`, `interfaces`, `dynamics_models`
 
@@ -159,7 +159,7 @@ RAS safety note: all public examples in this repository use synthetic demonstrat
 
 ## Data Contract (Locked)
 
-- Current schema contract: **v0.14.5** (CGMES 3.0+ only). Readers accept `v0.14.5` / `0.14.5` only. Columns match v0.14.4 (`dc_converters`, branch-end shunts, computational-load ride-through). The v0.14.5 break is the locked `dynamics_models.params` vocabulary (`p1`..`pN`, `WTTQA1` `pwr1`..`pwr4`). Re-export v0.14.4 files. CIM leaves the new shunt and load fields null.
+- Current schema contract: **v0.14.6** (CGMES 3.0+ only). Writers emit `v0.14.6`. Readers accept `v0.14.6` / `0.14.6` and `v0.14.5` / `0.14.5`. v0.14.6 adds eight trailing nullable computational-load screening columns. v0.14.5 files pad those columns null. The v0.14.5 dynamics vocabulary (`p1`..`pN`, `WTTQA1` `pwr1`..`pwr4`) stays locked. Re-export v0.14.4 files. CIM leaves the new shunt and load fields null.
 - Canonical source: raptrix-cim-arrow/src/schema.rs
 - Contract policy and semantics: docs/schema-contract.md
 - Plain-English field guide: [docs/rpf-field-guide.md](docs/rpf-field-guide.md)
@@ -173,11 +173,13 @@ RPF standardization here is intentional: it enables direct CIM-to-powerflow inte
 
 ### Versioning Policy
 
-Raptrix uses split versioning by design: schema contract version and crate release version evolve independently. The file-format contract is at schema **`v0.14.5`** and the converter crate release is **`0.7.6`**.
+Raptrix uses split versioning by design: schema contract version and crate release version evolve independently. The file-format contract is at schema **`v0.14.6`** and the converter crate release is **`0.7.7`**.
 
-Readers in this repository accept `v0.14.5` / `0.14.5` only. Other stamps must be re-emitted.
+Readers in this repository accept `v0.14.6` / `0.14.6` and `v0.14.5` / `0.14.5`. Older stamps must be re-emitted.
 
-**v0.14.5**: same tables and columns as v0.14.4. Locked dynamics parameter names. `WTTQA1` breakpoints are `pwr1`..`pwr4`. Positional keys are `p1`..`pN`.
+**v0.14.6**: trailing nullable computational-load screening fields (`it_pe_fraction`, `cooling_fraction`, `cooling_trip_v_pu`, `multi_sag_count`, `multi_sag_window_s`, `envelope_preset`, `model_verified_unix`, `qualified_change_pending`). `envelope_preset` is an open tag. Reference tags are `nerc_prc_029_2026`, `pjm_att_d2_2026`, `ercot_nogrr_282_2026`, and `wecc_llb_2026`.
+
+**v0.14.5**: same tables and columns as v0.14.4. Locked dynamics parameter names. `WTTQA1` breakpoints are `pwr1`..`pwr4`. Positional keys are `p1`..`pN`. Still readable.
 
 **v0.14.4**: `dc_converters` plus trailing nullable branch-end shunts and computational-load frequency / restore / requirement fields. `p_setpoint_mw` stays rectifier DC power. See [docs/dc-and-shunt-ends-0.14.4.md](docs/dc-and-shunt-ends-0.14.4.md). Current readers reject this stamp.
 
@@ -254,7 +256,18 @@ Contribution guidance:
 
 Note: `.rpf` Arrow IPC is the locked target profile and the default writer output for this repository.
 
-Current implementation priority is a clean and testable path to Arrow/Parquet output, while keeping APIs simple for incremental model coverage.
+## Arrow library pin
+
+`.rpf` is an Arrow IPC file. This crate writes it with the Rust `arrow` crate **59.3.0** (`arrow-rs`). The solver in `raptrix-core` reads it with the C++ library inside **PyArrow 25.0.1**. Those are different release trains. 59 is not a newer PyArrow than 25.
+
+Stay on these pins until a reader or writer change requires a move:
+
+| Library | Pinned | Latest as of 2026-11-08 | Why this crate does not take it |
+| --- | --- | --- | --- |
+| Rust `arrow` | 59.3.0 | 60.1.0 | 60.0 is Parquet encodings, page indexes, and compute-kernel work. IPC file read and write for this schema is unchanged. MSRV rises to 1.88, which this repo already satisfies, but the bump does not make RPF faster. |
+| PyArrow / Arrow C++ | 25.0.1 | 26.0.1 | 26.0 deprecates Feather V1 and fixes Parquet readers. Official wheels still compile Parquet into `arrow.dll`. Linking 26 replaces the solver DLL and the compliance hashes. |
+
+There is no `parquet` crate dependency. Raptrix does not read or write Parquet case files. A string `parquet-cpp-arrow version 25.0.1` inside the PyArrow `arrow.dll` is how that wheel identifies its Arrow C++ build. It is not a second product library.
 
 ## Performance Snapshot
 

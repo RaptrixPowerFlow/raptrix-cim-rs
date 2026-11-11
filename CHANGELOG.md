@@ -11,6 +11,18 @@ Copyright (c) 2026 Raptrix Power
 
 ## Unreleased
 
+- Remove the Rust `parquet` crate and the ignored SmallGrid dump `smallgrid_branches.parquet`. `.rpf` stays Arrow IPC via Rust `arrow` **59.3.0**. PyArrow stays **25.0.1** in `raptrix-core`. arrow-rs 60 and PyArrow 26 are not adopted: their new surface is Parquet, and an official PyArrow wheel still compiles Parquet into `arrow.dll`.
+
+## Converter 0.7.7 — RPF v0.14.6 computational-load screening fields (2026-11-11)
+
+### Converter release: Crate version 0.7.7 (raptrix-cim-arrow) / 0.7.7 (raptrix-cim-rs) | Arrow schema v0.14.6
+
+Writers emit **v0.14.6**. Readers accept **`v0.14.6` / `0.14.6` and `v0.14.5` / `0.14.5`**. A v0.14.5 file pads eight trailing `computational_load_profiles` columns null. The 18 canonical tables are unchanged. `v0.15.0` stays reserved.
+
+- Optional `it_pe_fraction`, `cooling_fraction`, `cooling_trip_v_pu`, `multi_sag_count`, `multi_sag_window_s`, `envelope_preset`, `model_verified_unix`, and `qualified_change_pending`.
+- `envelope_preset` is an open string. Reference tags are `nerc_prc_029_2026`, `pjm_att_d2_2026`, `ercot_nogrr_282_2026`, and `wecc_llb_2026`. A custom tag is valid. No curve is stored in the tag.
+- Recovery math and secondary overvoltage screening stay in the consumer. This crate only checks ranges.
+
 ## Converter 0.7.6 — RPF v0.14.5 dynamics vocabulary (2026-10-16)
 
 ### Converter release: Crate version 0.7.6 (raptrix-cim-arrow) / 0.7.6 (raptrix-cim-rs) | Arrow schema v0.14.5

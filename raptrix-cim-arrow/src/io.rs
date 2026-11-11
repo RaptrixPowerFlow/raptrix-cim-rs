@@ -1919,6 +1919,137 @@ mod tests {
     }
 
     #[test]
+    fn v0146_clp_round_trip_and_v0145_prefix_pads_null() -> Result<()> {
+        use crate::computational_load::{
+            ComputationalLoadProfileRow, build_computational_load_profiles_batch,
+        };
+
+        let tmp_dir = std::env::temp_dir().join("raptrix_cim_arrow_clp_v0146_dual_read");
+        std::fs::create_dir_all(&tmp_dir)?;
+        let current_path = tmp_dir.join("v0146.rpf");
+        let legacy_path = tmp_dir.join("v0145_prefix.rpf");
+
+        let mut table_batches: HashMap<&'static str, RecordBatch> = all_table_schemas()
+            .into_iter()
+            .map(|(name, schema)| (name, RecordBatch::new_empty(Arc::new(schema))))
+            .collect();
+        table_batches.insert(
+            TABLE_COMPUTATIONAL_LOAD_PROFILES,
+            build_computational_load_profiles_batch(&[ComputationalLoadProfileRow {
+                bus_id: Some(42),
+                it_pe_fraction: Some(0.72),
+                cooling_fraction: Some(0.22),
+                cooling_trip_v_pu: Some(0.35),
+                multi_sag_count: Some(2),
+                multi_sag_window_s: Some(10.0),
+                envelope_preset: Some("pjm_att_d2_2026".into()),
+                model_verified_unix: Some(1_793_491_200),
+                qualified_change_pending: Some(false),
+                ..Default::default()
+            }])?,
+        );
+        write_root_rpf(
+            &current_path,
+            &table_batches,
+            &RootWriteOptions {
+                include_computational_load_profiles: true,
+                ..Default::default()
+            },
+        )?;
+
+        let current = read_rpf_tables(&current_path)?;
+        let clp = current
+            .iter()
+            .find(|(name, _)| name == TABLE_COMPUTATIONAL_LOAD_PROFILES)
+            .context("v0.14.6 computational_load_profiles")?
+            .1
+            .clone();
+        assert_eq!(
+            clp.num_columns(),
+            computational_load_profiles_schema().fields().len()
+        );
+        let cooling = clp
+            .column_by_name("cooling_trip_v_pu")
+            .context("cooling_trip_v_pu")?
+            .as_any()
+            .downcast_ref::<Float64Array>()
+            .context("cooling_trip_v_pu f64")?;
+        assert!((cooling.value(0) - 0.35).abs() < 1e-12);
+        let meta = rpf_file_metadata(&current_path)?;
+        assert_eq!(
+            meta.get(METADATA_KEY_VERSION).map(String::as_str),
+            Some("v0.14.6")
+        );
+
+        let file = File::open(&current_path)?;
+        let mut reader = arrow::ipc::reader::FileReader::try_new(file, None)?;
+        let source_schema = reader.schema();
+        let root = reader.next().context("legacy rewrite source batch")??;
+        let clp_idx = source_schema.index_of(TABLE_COMPUTATIONAL_LOAD_PROFILES)?;
+        let source_clp = root
+            .column(clp_idx)
+            .as_any()
+            .downcast_ref::<StructArray>()
+            .context("clp struct")?;
+        let keep = source_clp.num_columns() - 8;
+        let shortened = StructArray::new(
+            source_clp.fields().iter().take(keep).cloned().collect(),
+            source_clp.columns().iter().take(keep).cloned().collect(),
+            source_clp.nulls().cloned(),
+        );
+        let mut fields: Vec<Field> = source_schema
+            .fields()
+            .iter()
+            .map(|field| field.as_ref().clone())
+            .collect();
+        fields[clp_idx] = Field::new(
+            TABLE_COMPUTATIONAL_LOAD_PROFILES,
+            shortened.data_type().clone(),
+            true,
+        );
+        let mut columns = root.columns().to_vec();
+        columns[clp_idx] = Arc::new(shortened);
+        let mut legacy_meta = source_schema.metadata().clone();
+        legacy_meta.insert(METADATA_KEY_VERSION.to_string(), "v0.14.5".to_string());
+        legacy_meta.insert(METADATA_KEY_RPF_VERSION.to_string(), "v0.14.5".to_string());
+        let legacy_schema = Arc::new(Schema::new_with_metadata(fields, legacy_meta));
+        let legacy_batch = RecordBatch::try_new(legacy_schema.clone(), columns)?;
+        let mut out = File::create(&legacy_path)?;
+        let mut writer = FileWriter::try_new(&mut out, &legacy_schema)?;
+        writer.write(&legacy_batch)?;
+        writer.finish()?;
+        drop(writer);
+
+        let legacy_meta = rpf_file_metadata(&legacy_path)?;
+        assert_eq!(
+            legacy_meta.get(METADATA_KEY_VERSION).map(String::as_str),
+            Some("v0.14.5")
+        );
+        let legacy_tables = read_rpf_tables(&legacy_path)?;
+        let legacy_clp = &legacy_tables
+            .iter()
+            .find(|(name, _)| name == TABLE_COMPUTATIONAL_LOAD_PROFILES)
+            .context("padded v0.14.5 computational_load_profiles")?
+            .1;
+        assert_eq!(
+            legacy_clp.num_columns(),
+            computational_load_profiles_schema().fields().len()
+        );
+        let padded = legacy_clp
+            .column_by_name("envelope_preset")
+            .context("padded envelope_preset")?;
+        assert!(padded.is_null(0));
+        let bus = legacy_clp
+            .column_by_name("bus_id")
+            .context("bus_id")?
+            .as_any()
+            .downcast_ref::<Int32Array>()
+            .context("bus_id i32")?;
+        assert_eq!(bus.value(0), 42);
+        Ok(())
+    }
+
+    #[test]
     fn enable_clp_on_file_without_table_nonempty() -> Result<()> {
         use crate::computational_load::{
             ComputationalLoadProfileRow, build_computational_load_profiles_batch,
@@ -2046,7 +2177,7 @@ mod tests {
             .expect_err("reader should reject missing required nominal_kv fields");
         let message = format!("{err:#}");
         assert!(message.contains("missing non-nullable field 'to_nominal_kv'"));
-        assert_eq!(SCHEMA_VERSION, "v0.14.5");
+        assert_eq!(SCHEMA_VERSION, "v0.14.6");
         Ok(())
     }
 
