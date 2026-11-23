@@ -40,7 +40,7 @@ raptrix-cim-arrow = { path = "raptrix-cim-arrow", version = "0.7.7" }
 # Rust Arrow IPC for the `.rpf` case file. This is arrow-rs 59.3, not PyArrow.
 # PyArrow 25.0.1 is the C++ library raptrix-core links. Do not treat those
 # numbers as one series, and do not add the `parquet` crate: RPF is not Parquet.
-arrow = "59.3"
+arrow = { version = "59.3", features = ["ipc_compression"] }
 
 # anyhow gives beginner-friendly `?` error propagation in main()
 anyhow  = "1.0"

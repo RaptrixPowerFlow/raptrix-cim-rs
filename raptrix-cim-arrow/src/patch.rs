@@ -22,7 +22,7 @@ use arrow::ipc::writer::FileWriter;
 use arrow::record_batch::RecordBatch;
 use memmap2::MmapOptions;
 
-use crate::io::row_count_metadata_key;
+use crate::io::{ipc_write_options_from_env, row_count_metadata_key};
 use crate::schema::{
     BRANDING, METADATA_KEY_BRANDING, METADATA_KEY_RPF_VERSION, METADATA_KEY_VERSION,
     SCHEMA_VERSION, TABLE_METADATA, TableOwnership, is_solver_root_metadata_key, table_ownership,
@@ -418,7 +418,8 @@ pub fn apply_rpf_patch(
             output_path.display()
         )
     })?;
-    let mut writer = FileWriter::try_new(&mut output, &out_schema)
+    let write_options = ipc_write_options_from_env()?;
+    let mut writer = FileWriter::try_new_with_options(&mut output, &out_schema, write_options)
         .context("failed to initialize patched Arrow IPC FileWriter")?;
     writer.write_metadata(METADATA_KEY_BRANDING, preserved_branding);
     writer.write_metadata(METADATA_KEY_VERSION, preserved_version);
