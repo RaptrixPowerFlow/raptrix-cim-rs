@@ -5,9 +5,9 @@ Copyright (c) 2026 Raptrix Power
 
 # RPF v0.14.4 — converter ends, branch-end shunts, load ride-through
 
-**Status: column shape locked in v0.14.4. Current writers emit v0.14.6 (crate 0.7.7) and still read v0.14.5.**
+**Historical — superseded by the [RPF v0.14.7 schema contract](schema-contract.md).** This note records the origins of the DC terminal and ride-through fields. Its original branch-end scaling and aggregation rules were incorrect.
 
-This note describes the v0.14.4 columns. v0.14.5 keeps them and locks the dynamics parameter vocabulary. v0.14.6 adds trailing computational-load screening columns and still reads v0.14.5. `v0.15.0` is reserved for the first supported product freeze. Files stamped older than v0.14.5 must be re-emitted.
+Readers accept only `v0.14.7` or `0.14.7`; writers emit `v0.14.7`. Re-emit from authoritative inputs, never by restamping an earlier file. See the [field guide](rpf-field-guide.md) for the current layout.
 
 ## Two-terminal DC
 
@@ -17,11 +17,11 @@ This note describes the v0.14.4 columns. v0.14.5 keeps them and locks the dynami
 
 `p_setpoint_mw` is rectifier DC power for power control (`MDC = 1`), including when the metering flag names the inverter. `q_from_mvar` and `q_to_mvar` are fixed injections. They stay null when the reactive power is voltage-dependent. Do not copy the DC schedule into bus `p_sched`.
 
-The 11-column solved-snapshot dialect of `dc_lines_2w` is unchanged and read-only.
+The former 11-column solved-snapshot dialect is no longer accepted.
 
 ### `dc_converters`
 
-Every v0.14.4 writer emits this table, including a zero-row table when the case has no terminals. `RootWriteOptions.include_dc_converters` defaults to true. Stamp `raptrix.features.dc_converters=true` when the table is present. A v0.14.4 file that omits the table fails validation. The table is not one of the 18 equipment tables in `all_table_schemas()`. Ownership is converter-owned, so a solver patch keeps the source table.
+In v0.14.7 `dc_converters` is required table 19, including a zero-row table when the case has no terminals. The former option and feature key are retired. A solver patch keeps the converter-owned source table.
 
 Two rows per line that has terminal records, keyed by `dc_line_id` plus `role`. A line has two AC ends. A shorthand one-line DC record produces a `dc_lines_2w` row and no converter row. Multi-terminal DC is not modeled here.
 
@@ -62,20 +62,13 @@ Q_mvar = P_mw * sin(phi) / cos(phi)
 
 `Q_mvar` is absorbed from the AC bus. `xc_ohm`, `alpha_deg`, and `gamma_deg` are not inputs to this equation.
 
-## Branch-end shunts
+## Branch-end shunts — corrected in v0.14.7
 
-`branches` gains four trailing nullable Float64 columns after `is_bptf`: `g_from`, `b_from`, `g_to`, `b_to`. They are PSS/E `GI` / `BI` / `GJ` / `BJ` divided by `metadata.base_mva`. Positive susceptance is capacitive. Null means the source has no per-end fields. A parsed 0 is stored as 0.
+`branches.g_from`, `b_from`, `g_to` and `b_to` are nullable Float64. Copy PSS/E `GI` / `BI` / `GJ` / `BJ` directly: these admittances are already per-unit. Positive susceptance is capacitive. Preserve missing values as null and explicit zero as zero, including on inactive branches.
 
 `branches.b_shunt` remains total line charging. It is not the sum of the end shunts.
 
-`buses.g_shunt` and `buses.b_shunt` stay the derived injection:
-
-```text
-g_shunt = bus GL/SBASE + fixed g + in-service g_from at the from bus + in-service g_to at the to bus
-b_shunt = bus BL/SBASE + fixed b + in-service b_from at the from bus + in-service b_to at the to bus
-```
-
-A solver that already injects the bus aggregates must not also add the new branch columns. CIM exports write the four columns null. Line length and zero-sequence are not added.
+`buses.g_shunt` and `buses.b_shunt` contain only bus shunts. Each energized branch contributes its end admittances at their respective terminals, separately from line charging. Tripping the branch removes both contributions; restoring it restores them. See [electrical conventions](schema-contract.md#identity-and-electrical-conventions).
 
 ## Computational-load ride-through
 
@@ -83,7 +76,7 @@ No new load table. On `computational_load_profiles`:
 
 - `frequency_transfer_curve`: same stage shape as `voltage_transfer_curve`, with `f_hz` instead of `v_pu`. Actions stay `transfer`, `trip`, `partial_transfer`. This is what the facility does.
 - `reconnection_params.restore_fraction` and `restore_time_s`: both null, or both set. The fraction is in (0, 1]. The time is seconds after voltage is back in the continuous band. `ramp_mw_per_min` stays the plant ramp.
-- `ride_through_requirement`: nullable struct of `voltage_bands` and `frequency_bands`. Each band is `{low, high, t_ms?}`. Null `t_ms` means continuous inside that closed interval. This is a must-remain-connected envelope. It is not checked against the facility curves. A facility curve may transfer inside a band the requirement still calls continuous.
+- `ride_through_requirement`: nullable struct of `voltage_bands` and `frequency_bands`. The bands are `{v_low_pu, v_high_pu, t_ms?}` and `{f_low_hz, f_high_hz, t_ms?}` respectively. Null `t_ms` means continuous inside that closed interval. This is a must-remain-connected envelope. A facility curve may transfer inside a band the requirement still calls continuous.
 
 Applicability gates, tariff section numbers, and filing prose are not columns. A label belongs in `protection_settings_provenance` or study metadata. Converters leave the new load fields null. One synthetic requirement band may be authored with `source = study_assumption`.
 

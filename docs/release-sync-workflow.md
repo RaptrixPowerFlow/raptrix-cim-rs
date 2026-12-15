@@ -1,100 +1,77 @@
 # Cross-Repo Release Sync Workflow
 
-This repository is the canonical source of truth for the Raptrix `.rpf` schema contract and CIM-to-RPF mapping behavior.
+Raptrix Power maintains the [RPF schema contract](schema-contract.md) and CIM-to-RPF mapping in `raptrix-cim-rs`.
 
-## Scope
+## Current release boundary
 
-- Master contract owner: `raptrix-cim-rs`
-- Downstream consumers:
-  - `raptrix-psse-rs`
-  - `raptrix-core`
-  - `raptrix-studio`
+Both workspace crates target **0.8.0**. The independent schema version is **v0.14.7**.
+Read only `v0.14.7` or `0.14.7`; always write `v0.14.7`. This is a **breaking
+pre-freeze exception** to normal schema patch numbering. Reserve `v0.15.0` for the
+external freeze. See the [migration guide](../MIGRATION.md) for exact field moves.
 
-## Automatic release tags (CI)
+Re-emit every older case from authoritative inputs with the default ZSTD settings.
+Do not restamp cases, accept legacy layouts, coerce old wire types or add reader
+aliases. Preserve older artifacts separately with their matching tools for comparison.
 
-Pushing to ``main`` runs **Auto release tag** (``.github/workflows/auto-release-tag.yml``):
+## Prepare and validate locally
 
-- Reads the root ``Cargo.toml`` ``[package]`` version for ``raptrix-cim-rs``.
-- If ``refs/tags/vX.Y.Z`` is **not** on ``origin`` for that version, it creates and pushes an annotated tag at the **current** ``main`` commit (works with merge, squash, and rebase — no ``github.event.before`` comparison).
-- After the tag push, **Auto release tag** calls ``workflow_dispatch`` on **Release** (``.github/workflows/release.yml``) for that tag ref. This is required because **pushes performed with the default ``GITHUB_TOKEN`` do not start new workflow runs**, so a tag-only push from Actions would otherwise never build binaries.
+Run this process when changing the Arrow contract, mapping, parser, writer, patch
+behavior, profile detection, metadata or related documentation.
 
-**Backfill:** GitHub → **Actions** → **Auto release tag** → **Run workflow**. Set **dry_run** to ``true`` to log only.
-
-Version bumps must remain the single source of truth in root ``Cargo.toml`` (keep ``raptrix-cim-arrow`` dependency version in sync, e.g. via ``./scripts/sync-versions.ps1``).
-
-### PAT / permissions (org repositories)
-
-Fine-grained PATs must be **explicitly allowed for the RaptrixPowerFlow organization** and granted at least:
-
-- **Contents:** read/write (push tags, create releases)
-- **Actions:** read/write (optional: dispatch ``release.yml`` manually via API)
-
-If ``git push`` or ``POST .../actions/workflows/.../dispatches`` returns **403 Resource not accessible**, the token is authenticated but **not authorized for this repo** — update the PAT’s repository access or use an org role with push rights.
-
-**Manual release dispatch** (same inputs as the Actions UI), once ``GH_TOKEN`` is set:
+1. Update `RPF_VERSION`, `SUPPORTED_RPF_VERSIONS` and `BRANDING` in `raptrix-cim-arrow/src/schema.rs`. Align the contract, [field guide](rpf-field-guide.md), both READMEs, migration guide and tests.
+2. Insert a new `### Converter release: Crate version …` line in `CHANGELOG.md` **above** the previous one. The helper rewrites only the first matching release line. Verify the previous versions remain intact.
+3. Run the following from the workspace root in PowerShell 7. Cargo updates the workspace entries in `Cargo.lock`. The consistency check derives its targets from the root package and `RPF_VERSION`; it does not verify every document or the lockfile.
 
 ```powershell
-./scripts/trigger-release-dispatch.ps1 -Version 0.3.4
+./scripts/sync-versions.ps1 -Version 0.8.0 -SchemaVersion v0.14.7
+cargo check --offline --workspace --all-targets
+./scripts/sync-versions.ps1 -Check
+./scripts/pre-release-check.ps1
 ```
 
-Use ``-Draft`` for a draft GitHub Release; ``-SkipPublish`` to build artifacts only (rare).
+The offline check needs a populated local dependency cache. Require successful version,
+format, compile and test results; inspect the individual commands, not just the final
+script message. Verify schema/guide parity and run the [public regression matrix](../README.md#required-regression-gate).
+Use only cleared public or synthetic inputs. A skipped required check is not a pass.
 
-## Release Triggers
+## Contract checks
 
-Run this workflow on any of the following changes:
+- Emit all 19 required tables in canonical order, with `dc_converters` last before optional tables, even when empty. Drop its feature flag and writer option. Read root tables by name and require the canonical layout for each known table.
+- Test both accepted stamp forms and reject conflicting, older and future versions, missing required tables and obsolete snapshot layouts. Check signed name dictionaries, UTC microsecond precision and stable switched-shunt IDs across parent, bank and solved rows.
+- Verify `facts_devices` is the sole FACTS input. Keep branch-end admittances in native per unit on branches only, separate from bus shunts and total charging.
+- Exercise `facility_memberships`, `contingency_outcomes`, `sal_provenance`, `model_upgrade_audit` and the advisory fields on `scenario_context`. Check joins, case modes and logical counts. Reject stale feature claims, including empty RAS. Test absent and populated optional groups.
+- Validate both solver patch inputs. Preserve converter extensions, merge shared metadata and recompute output stamps, counts and features. Verify fresh actual base solves replace or clear outcomes, while metadata-only and seed-only edits do not imply a new solve.
 
-- `raptrix-cim-arrow/src/schema.rs`
-- `docs/schema-contract.md`
-- `src/rpf_writer.rs`
-- `src/parser.rs`
-- Any CLI behavior that affects profile detection or metadata emission
+## Downstream qualification
 
-## Versioning Rules
+Use the same reproducible local `raptrix-cim-arrow` 0.8.0 candidate throughout.
+Record the candidate identity, toolchain, dependency resolution and build settings.
+Keep temporary local overrides out of release manifests. Do not depend on an unpublished
+tag for local testing. Coordinate final dependency pins and lockfiles separately.
 
-- Current gate: writers emit **v0.14.6**. Readers accept **v0.14.6** / **0.14.6** and **v0.14.5** / **0.14.5**. **v0.15.0** is the first supported product freeze, not this computational-load cut.
-- PATCH: same tables and columns. Includes a locked `params` vocabulary change that rejects the previous stamp. No dual-read and no key alias.
-- MINOR: wire-shape changes (new required or optional fields/tables/metadata keys, or a type change). `v0.15.0` stays reserved for the product freeze.
-- MAJOR: breaking wire-shape changes (required field or table rename/removal/reorder/type change) once the contract leaves 0.x.
-- The v0.13.1 stamp was a one-release exception for trailing computational-load columns. It is not a precedent for the current gate.
+1. Qualify `raptrix-psse-rs`, `raptrix-pslf-rs` and `raptrix-sal-rs` against the shared candidate. Check per-end units, orientation, nulls versus zeros, memberships, stable shunt joins, FACTS and SAL sidecar preservation. Require all three suites before solver qualification.
+2. Align `raptrix-core` direct and patched exports and both patch backends. Compare RAW and RPF imports to an independent asymmetric-end reference. Check zero-end controls, terminal flows, outages and restoration against a full rebuild. Validate numerical results and performance on fresh public goldens before continuing.
+3. Qualify `raptrix-sentinel`, `raptrix-studio`, `rpf-validator` and `raptrix-test-suite` with the same builds. Exercise conversion, solving, validation, editing, save/reopen, screening and baseline workflows. Verify the binaries and libraries actually loaded.
 
-## Canonical Release Steps
+Preserve references before regenerating any goldens. Compare matched workloads and
+settings with repeated release runs. Record accuracy, workload counts, timing variation,
+memory and file sizes. Repeat and profile median slowdowns above 3%; this is not a
+regression allowance. Block unexplained deltas, missing coverage and confirmed regressions.
 
-1. Validate this repo on main:
-   - `cargo fmt --all -- --check`
-   - `cargo check --workspace --all-targets`
-   - `cargo test --workspace --all-targets`
-2. Tag release:
-   - `vX.Y.Z` for crate release
-   - optional `schema-vX.Y.Z` for explicit contract milestones
-3. Ensure GitHub action `Master Contract CI` publishes the contract artifact.
-4. Publish release notes with:
-   - schema/contract impact summary
-   - **Interoperability posture**: IEC 61970 CIM 17+ baseline across supported profile exchanges
-   - **CGMES ingest compatibility**: v3.0+ only (breaking change in v0.8.0)
-   - **Public dataset note**: ENTSO-E CAS is the canonical public validation corpus
-   - migration notes for downstream repos
+## Publication boundary and automatic tags
 
-## Downstream Sync Checklist
+Before any outbound changes, run the tracked public-safety check and inspect proposed
+files, artifacts and release notes locally for restricted data, private paths, ownership,
+licenses and third-party attribution. Include the migration requirement, IEC 61970 CIM 17+
+baseline, CGMES 3.0+ ingest scope and public ENTSO-E CAS coverage in the release notes.
+**Stop for explicit approval of the destinations and release effects.** Local validation
+does not authorize a push, pull request, tag, workflow dispatch, upload or release.
 
-### raptrix-core
+Pushing to `main` can publish a release without a separate manual tagging step:
 
-1. PR-D first on existing `protection_contingencies.tripped_elements` + study-JSON pairs (works on v0.13.1).
-2. After this 0.14.0 crate: honor `reserved=true` and ingest `contingency_sequences` when the feature flag is on.
-3. Update embedded or vendored schema references to current contract.
-4. Re-run CMake configure/build and import validation for local `.rpf` samples (generate `v014_funnel_demo.rpf` with `cargo test -p raptrix-cim-arrow --test v014_funnel_demo`; do not expect `.rpf` files in the clone).
-
-### raptrix-studio
-
-1. Bump to crate 0.7.0 when writing `tpl_category`, `reserved`, or `contingency_sequences`.
-2. Validate `.rpf` loading against current release artifact (dual-read of 0.13.x does not require a writer bump).
-3. Confirm optional table handling remains non-breaking.
-4. Re-run typecheck/test/build validation.
-
-### raptrix-psse-rs (writer bump)
-
-1. Update dependency to latest `raptrix-cim-arrow` 0.7.0 when emitting the new fields.
-2. Re-run parser and output tests.
-3. Confirm no local schema fork or duplicate contract files remain.
+- **Auto release tag** reads `[package].version` from the root `Cargo.toml`. If `v0.8.0` is missing, it creates an annotated crate tag at the pushed commit. The schema stamp is not the crate tag.
+- A tag pushed with the default workflow token needs an explicit **Release** dispatch. A personal access token push triggers the tag listener instead. If the tag exists but its release is missing, automation can dispatch the release for that existing tag.
+- **Master Contract CI** validates the workspace and uploads `rpf-contract-master`. Tag runs can attach the contract documents and schema source to a GitHub Release.
 
 ## CI crash notes (keep this current)
 
@@ -107,16 +84,14 @@ These are the failure modes that have burned time on `main`. Fix the gate here b
 | **Master Contract** | `cargo fmt --all -- --check` | Run `cargo fmt --all` before push. Clippy is **not** a Master Contract gate. |
 | **Markdown Lint** | blanks-around-lists (`MD032`) | Blank line before/after lists in `CHANGELOG.md` and ADRs. |
 | **Version Consistency** | root crate version ≠ `raptrix-cim-arrow` dep / crate | `./scripts/sync-versions.ps1 -Check` |
-| **Auto release tag** | 403 / tag exists / `GITHUB_TOKEN` does not chain workflows | PAT needs Contents + Actions; this workflow dispatches **Release** after tagging. |
+| **Auto release tag** | 403 or missing release | Check the workflow's Contents and Actions permissions and the tag's target before any approved retry. |
 | **Release** | `scripts/pre-release-check.ps1` (fmt / check / test) on Linux | Same commands as Master Contract; matrix is Windows / Linux / macOS. |
 
 Do **not** hard-code machine-local paths (OneDrive, usernames, `External_Share`) in tests. Optional local datasets belong behind `RAPTRIX_TEST_DATA_ROOT` or `RAPTRIX_EXTERNAL_RPF_DIR`.
 
-## Compatibility Guardrails
+## Future versioning
 
-- Readers must tolerate unknown trailing root columns and unknown metadata keys.
-- Writers in this repo must preserve canonical required root table ordering.
-- Any planned breaking contract change must include:
-  - MAJOR version bump
-  - migration guide section in release notes
-  - downstream update tasks in all three consumer repos
+Normally a schema patch keeps the wire shape unchanged. Use a minor version for
+additive wire changes and a major version for breaking changes after 0.x. The
+v0.14.7 exception is not a precedent for future patches. Document each change's
+read range, writer stamp, migration path and downstream validation requirements.

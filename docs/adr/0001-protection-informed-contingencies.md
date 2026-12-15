@@ -5,6 +5,8 @@ Copyright (c) 2026 Raptrix Power
 
 # ADR 0001: Protection-Informed Contingencies and Post-Event Topology Metadata
 
+> Historical proposal for v0.11.0. For active versions, root order and group validation see the [v0.14.7 contract](../schema-contract.md). Protection and topology remain optional after 19 required tables; executable RAS and model upgrade audits are separate.
+
 - **Status**: Proposed (Phase 0 — open contract)
 - **Target contract**: RPF v0.11.0 (additive, optional tables)
 - **Scope**: `raptrix-cim-rs` / `raptrix-cim-arrow` only. No closed-core solver changes.

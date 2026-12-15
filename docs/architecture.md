@@ -2,7 +2,7 @@
 
 ## Purpose
 
-raptrix-cim-rs turns CIM RDF/XML (including CGMES profile sets) into Arrow-native outputs for power-flow and related solver pipelines, with a locked **v0.14.6** Raptrix Power Interchange schema contract (`raptrix-cim-arrow` **0.7.7**; writers emit v0.14.6 and readers also accept v0.14.5).
+Raptrix Power's `raptrix-cim-rs` turns CIM RDF/XML (including CGMES profile sets) into Arrow-native outputs for power-flow and related solver pipelines. The CIM and CIM-Arrow crates target **0.8.0** and the **v0.14.7** Raptrix Power Interchange contract.
 
 The architecture is IEC 61970 CIM 17+ based, with ENTSO-E CGMES v3.0.3 used as the public regression corpus.
 
@@ -24,16 +24,16 @@ The architecture is IEC 61970 CIM 17+ based, with ENTSO-E CGMES v3.0.3 used as t
 4. Resolve references needed for topology, voltages, and numeric rows (including optional BaseVoltage / geo joins).
 5. Collapse connectivity to solver-friendly topological buses when configured (default).
 6. Build Arrow arrays and RecordBatch values for the locked RPF root layout.
-7. Serialize with Raptrix schema metadata (`raptrix.version` / `rpf_version` = `v0.14.6`).
+7. Serialize with Raptrix schema metadata (`raptrix.version` / `rpf_version` = `v0.14.7`).
 
 Current serialization status:
 
-- Contract target container: `.rpf` Arrow IPC (streaming or memory-mapped).
-- Writers emit the locked v0.14.6 root; readers accept `v0.14.6` / `0.14.6` and `v0.14.5` / `0.14.5`.
+- Container: Arrow IPC File (`.rpf`), ZSTD by default.
+- Readers accept only `v0.14.7` or `0.14.7`. This breaking pre-freeze change requires re-emission from authoritative inputs, not restamping.
 
 ## Core Modules
 
-- `raptrix-cim-arrow/src/schema.rs`: locked v0.14.6 table schemas, metadata constants, and table registry helpers.
+- `raptrix-cim-arrow/src/schema.rs`: table schemas, metadata constants, ownership and registry helpers.
 - `raptrix-cim-arrow/src/io.rs`: generic `.rpf` root-file assembly, validation, and readback helpers.
 - `src/models`: CIM types and trait hierarchy.
 - `src/parser.rs`: parse helpers and profile-specific row mapping.
@@ -47,9 +47,12 @@ Current serialization status:
 - Mapping boundary: typed model values to solver-oriented row structures.
 - Serialization boundary: row structures to Arrow RecordBatch and output container bytes.
 
-Locked schema boundaries in **v0.14.0** (additive on the v0.13.0 clean cut):
+Locked schema boundaries:
 
-- all **18 required tables** must materialize (empty allowed)
+- all **19 required tables** must materialize, including `dc_converters` even when empty
+- 24 optional tables in 19 groups, selected from logical rows; preserve empty companions of populated groups
+- converter-owned `facility_memberships`, `sal_provenance` and `model_upgrade_audit`; solver-owned `contingency_outcomes` for actual solved snapshots
+- branch-only per-unit end admittances, separate from bus-only shunts and total line charging
 - hybrid identity: dense `Int32 bus_id` solver FKs + required `buses.bus_uuid`; optional equipment `mrid`
 - dictionary-encoded bus types (`PQ` / `PV` / `Slack`) and other string identity fields
 - explicit keys and FK references
@@ -57,12 +60,12 @@ Locked schema boundaries in **v0.14.0** (additive on the v0.13.0 clean cut):
 - optional GIS (`buses.latitude` / `longitude`) and source provenance metadata (replaces required `psse_version`)
 - strict planning-vs-solved semantics via `case_mode` and solved-state tables
 - nested Arrow types for contingencies, dynamics (`classical_params`), and RAS
-- unknown trailing columns ignored by readers (forward compatibility)
+- canonical root order on write; name-based root lookup on read, exact child fields and preservation of unknown struct extensions
 
 ## Canonical RAS Model
 
 - `remedial_action_schemes` is the single canonical RAS/SPS schema for new writes.
-- Legacy `protection_contingencies` / `topology_changes` may appear in older files; pre-0.13 contracts are not dual-read — re-emit through a current writer.
+- `protection_contingencies` describes outage sets; `topology_changes` describes post-event topology and requires populated protection data. Neither replaces executable RAS definitions.
 - Execution semantics are node/branch-first: trigger and action targeting can be represented without breaker-level topology.
 - Breaker-level refinement remains optional via existing node-breaker detail tables when available.
 - Public repository requirement: all RAS examples and fixtures are synthetic demonstration data only (no CEII).

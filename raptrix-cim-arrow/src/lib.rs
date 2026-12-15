@@ -43,6 +43,7 @@ mod patch;
 mod schema;
 pub mod shunt_control;
 pub mod tap_control;
+mod validation;
 
 pub use computational_load::{
     BuildoutEntry, ComputationalLoadProfileRow, DisturbanceCounter, FACILITY_CLASSES,
@@ -70,11 +71,7 @@ pub use dynamics::{
     build_dynamics_models_batch as build_dynamics_models_batch_full, read_dynamics_models_batch,
     validate_dynamics_models_batch,
 };
-pub use facility_membership::{
-    FACILITY_MEMBERSHIP_COLUMNS, FacilityMembershipStamp, apply_facility_membership_stamps,
-    ensure_membership_columns, facility_membership_fields, parent_membership_by_line_id,
-    resolve_branch_membership_row, resolve_facility_membership,
-};
+pub use facility_membership::*;
 pub use health::{
     RpfCaseAggregates, RpfCaseCounts, RpfCaseHealth, RpfConvergenceHints, RpfHealthGrade,
     RpfTables, RpfTopologySignals, TopologySource, format_health_report, inspect_rpf_case,
@@ -82,8 +79,8 @@ pub use health::{
 };
 pub use io::{
     RootWriteOptions, RpfSummary, TableSummary, read_rpf_tables, root_rpf_schema,
-    row_count_metadata_key, rpf_file_metadata, summarize_rpf, validate_rpf_file, write_root_rpf,
-    write_root_rpf_with_metadata,
+    root_rpf_schema_with_options, row_count_metadata_key, rpf_file_metadata, summarize_rpf,
+    validate_rpf_file, write_root_rpf, write_root_rpf_with_metadata,
 };
 pub use patch::apply_rpf_patch;
 pub use schema::*;

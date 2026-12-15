@@ -1,5 +1,7 @@
 # Roadmap
 
+**Current target: [RPF v0.14.7](schema-contract.md), CIM and CIM-Arrow 0.8.0.** This breaking pre-freeze exception requires re-emission from authoritative inputs. Compatibility statements in earlier milestones describe those releases only.
+
 ## Market Interoperability Position
 
 - CIM-first messaging: IEC 61970 CIM 17+ baseline for North American and European integrations.
@@ -58,7 +60,7 @@ Public positioning (sanitized):
 - Added two optional, backward-compatible root tables: `protection_contingencies` (protection-driven outage sets using a layered logical-group + optional breaker-level model) and `topology_changes` (declared post-event topology deltas such as bus splits and island formation).
 - Added optional file metadata `raptrix.features.protection_contingencies`, `raptrix.features.topology_changes`, and `rpf.protection.fidelity` (`logical` | `breaker_level` | `mixed`).
 - Extended the `contingencies.elements.element_type` vocabulary with the doc-level `protection_event` token (no wire-shape change).
-- Kept the required table set/order unchanged; `SUPPORTED_RPF_VERSIONS` accepts v0.11.0 and retains v0.10.0 for backward-compatible reads.
+- Kept the required table set/order unchanged; the v0.11.0 reader also accepted v0.10.0.
 - Documented the design and cross-repo consumption contract in `docs/adr/0001-protection-informed-contingencies.md`.
 
 Public positioning (sanitized):
@@ -66,12 +68,11 @@ Public positioning (sanitized):
 - RPF schema v0.11.0 adds additive, optional interchange support for protection-realistic contingencies and post-event topology metadata, while preserving full backward compatibility with existing bus-branch files and readers.
 - The representation is layered so producers can contribute a logical protection-group view from existing data today, and enrich it with breaker-level detail when available, without breaking changes.
 
-## 0.12 Canonical RAS/SPS Schema (In Progress, Additive Evolution)
+## 0.12 Canonical RAS/SPS Schema
 
 - Add optional canonical root table `remedial_action_schemes` for executable RAS/SPS sequencing (arming conditions, trigger conditions, delay/priority/merit-order, and remedial action sets).
 - Establish single-model policy for new writes: `remedial_action_schemes` is authoritative for RAS semantics.
-- Retain v0.11 `protection_contingencies` and `topology_changes` for backward-compatible reads and deterministic migration only (deprecated for new RAS writes).
-- Keep required table set/order unchanged and maintain additive backward compatibility for existing v0.11/v0.10 files.
+- Keep `protection_contingencies` and `topology_changes` for protection events and post-event topology, distinct from executable RAS.
 - Keep all public fixtures and examples synthetic/mock only; no CEII, utility IDs, or protected topology payloads.
 - Centralize validation artifacts on one golden regression path: `tests/data/external/results/release` from `cargo rpf-regression -- --profiles release --clean`.
 
@@ -81,7 +82,13 @@ Public positioning (sanitized):
 - Added optional `contingency_sequences` for portable sequential N-1-1 pairs.
 - Published generator identity mapping (`generators.generator_id` PK; `gen_trip` canonical token).
 - Documented analysis-only ownership of contingency outcome columns.
-- Dual-read of v0.13.1 / v0.13.0 retained; no re-export required.
+- The v0.14.0 reader retained v0.13.1 / v0.13.0; that compatibility window has closed.
+
+## 0.14.7 Contract alignment
+
+- Require `dc_converters` as table 19. Use one wire layout per table, signed Int32 string dictionaries, stable switched-shunt IDs and UTC microseconds.
+- Keep per-unit branch ends on branches, separate from bus shunts and line charging. Use `facts_devices` for FACTS inputs.
+- Separate facility memberships, contingency outcomes, SAL provenance and model upgrade audit rows. Derive optional feature flags from final logical data.
 
 ## Ongoing Focus Areas
 

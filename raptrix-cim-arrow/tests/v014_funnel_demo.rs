@@ -3,9 +3,9 @@
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 //! Synthetic v0.14 funnel demo `.rpf` for downstream reader tests.
-//! IDs are synthetic only (no CEII).
+//! All IDs and data are synthetic.
 //!
-//! Populates every v0.14 column, every `tpl_category` token (`P1`…`P7` /
+//! Populates the planning funnel columns, every `tpl_category` token (`P1`…`P7` /
 //! `unspecified` plus one untagged null), every sequence provenance, every
 //! known `element_type`, and the optional protection / topology columns
 //! (including `params` and `resulting_islands`). A tiny joinable network
@@ -22,17 +22,18 @@ use arrow::array::{
     MapFieldNames, StringArray, StringBuilder, StringDictionaryBuilder, new_null_array,
 };
 use arrow::buffer::OffsetBuffer;
-use arrow::datatypes::{DataType, Int32Type, UInt32Type};
+use arrow::datatypes::{DataType, Int32Type};
 use arrow::record_batch::RecordBatch;
 use raptrix_cim_arrow::{
-    ContingencyElementRow, ContingencyRow, ContingencySequenceRow, HIERARCHY_LEVEL_UNIT,
-    RootWriteOptions, SEQUENCE_PROVENANCES, TABLE_BRANCHES, TABLE_BUSES, TABLE_CONTINGENCIES,
-    TABLE_CONTINGENCY_SEQUENCES, TABLE_FIXED_SHUNTS, TABLE_GENERATORS, TABLE_LOADS, TABLE_METADATA,
-    TABLE_PROTECTION_CONTINGENCIES, TABLE_TOPOLOGY_CHANGES, TPL_CATEGORIES, all_table_schemas,
-    branches_schema, build_contingencies_batch_full, build_contingency_sequences_batch,
-    buses_schema, fixed_shunts_schema, generators_schema, loads_schema, metadata_schema,
-    protection_contingencies_schema, read_rpf_tables, rpf_file_metadata, topology_changes_schema,
-    write_root_rpf,
+    ContingencyElementRow, ContingencyRow, ContingencySequenceRow, FacilityMembershipStamp,
+    HIERARCHY_LEVEL_UNIT, RootWriteOptions, SEQUENCE_PROVENANCES, TABLE_BRANCHES, TABLE_BUSES,
+    TABLE_CONTINGENCIES, TABLE_CONTINGENCY_SEQUENCES, TABLE_FIXED_SHUNTS, TABLE_GENERATORS,
+    TABLE_LOADS, TABLE_METADATA, TABLE_PROTECTION_CONTINGENCIES, TABLE_TOPOLOGY_CHANGES,
+    TPL_CATEGORIES, all_table_schemas, apply_facility_membership_stamps, branches_schema,
+    build_contingencies_batch_full, build_contingency_sequences_batch, buses_schema,
+    fixed_shunts_schema, generators_schema, loads_schema, metadata_schema,
+    model_upgrade_audit_schema, protection_contingencies_schema, read_rpf_tables,
+    rpf_file_metadata, topology_changes_schema, write_root_rpf,
 };
 
 fn one_dict(value: &str) -> ArrayRef {
@@ -43,14 +44,6 @@ fn one_dict(value: &str) -> ArrayRef {
 
 fn n_dict(values: &[&str]) -> ArrayRef {
     let mut b = StringDictionaryBuilder::<Int32Type>::new();
-    for v in values {
-        b.append(*v).expect("append");
-    }
-    Arc::new(b.finish()) as ArrayRef
-}
-
-fn n_dict_u32(values: &[&str]) -> ArrayRef {
-    let mut b = StringDictionaryBuilder::<UInt32Type>::new();
     for v in values {
         b.append(*v).expect("append");
     }
@@ -224,13 +217,9 @@ fn topology_batch() -> Result<RecordBatch> {
             Arc::new(affected) as _,
             Arc::new(resulting_islands) as _,
             Arc::new(Int32Array::from(vec![Some(1)])) as _,
-            Arc::new(StringArray::from(vec![Some(
-                "synthetic BF backup; no CEII",
-            )])) as _,
+            Arc::new(StringArray::from(vec![Some("synthetic BF backup")])) as _,
             one_dict("declared"),
             one_params_map("isolated_mw", 12.5)?,
-            one_dict("Model_Alignment"),
-            one_dict("Planning_Study_Prep"),
         ],
     )
     .context("topology batch")
@@ -248,7 +237,6 @@ fn demo_contingencies() -> Result<RecordBatch> {
             }],
             tpl_category: Some("P1".into()),
             reserved: Some(false),
-            ..Default::default()
         },
         ContingencyRow {
             contingency_id: "LINE_2".into(),
@@ -260,7 +248,6 @@ fn demo_contingencies() -> Result<RecordBatch> {
             }],
             tpl_category: Some("P1".into()),
             reserved: None,
-            ..Default::default()
         },
         ContingencyRow {
             contingency_id: "LINE_3".into(),
@@ -272,7 +259,6 @@ fn demo_contingencies() -> Result<RecordBatch> {
             }],
             tpl_category: Some("P6".into()),
             reserved: Some(false),
-            ..Default::default()
         },
         ContingencyRow {
             contingency_id: "GEN_1".into(),
@@ -287,7 +273,6 @@ fn demo_contingencies() -> Result<RecordBatch> {
             }],
             tpl_category: Some("P3".into()),
             reserved: Some(false),
-            ..Default::default()
         },
         ContingencyRow {
             contingency_id: "TOWER_L1_L2".into(),
@@ -307,7 +292,6 @@ fn demo_contingencies() -> Result<RecordBatch> {
             ],
             tpl_category: Some("P7".into()),
             reserved: Some(true),
-            ..Default::default()
         },
         ContingencyRow {
             contingency_id: "BF_BUS47".into(),
@@ -317,12 +301,6 @@ fn demo_contingencies() -> Result<RecordBatch> {
                 status_change: true,
                 ..Default::default()
             }],
-            risk_score: Some(0.91),
-            cleared_by_reserves: Some(false),
-            voltage_collapse_flag: Some(false),
-            recovery_possible: Some(true),
-            recovery_time_min: Some(12.0),
-            greedy_reserve_summary: Some("synthetic analysis stamp; not a planning value".into()),
             tpl_category: Some("P4".into()),
             reserved: Some(true),
         },
@@ -338,7 +316,6 @@ fn demo_contingencies() -> Result<RecordBatch> {
             }],
             tpl_category: Some("unspecified".into()),
             reserved: None,
-            ..Default::default()
         },
         ContingencyRow {
             contingency_id: "BUS_SEC_47".into(),
@@ -352,7 +329,6 @@ fn demo_contingencies() -> Result<RecordBatch> {
             }],
             tpl_category: Some("P2".into()),
             reserved: Some(true),
-            ..Default::default()
         },
         ContingencyRow {
             contingency_id: "DELAYED_L1_L3".into(),
@@ -372,7 +348,6 @@ fn demo_contingencies() -> Result<RecordBatch> {
             ],
             tpl_category: Some("P5".into()),
             reserved: Some(true),
-            ..Default::default()
         },
         ContingencyRow {
             contingency_id: "SHUNT_47".into(),
@@ -386,7 +361,6 @@ fn demo_contingencies() -> Result<RecordBatch> {
             }],
             tpl_category: None,
             reserved: Some(false),
-            ..Default::default()
         },
     ])
 }
@@ -462,6 +436,26 @@ fn metadata_batch() -> Result<RecordBatch> {
     RecordBatch::try_new(Arc::new(schema), cols).context("metadata batch")
 }
 
+#[test]
+fn metadata_mode_patch_changes_only_the_flag() -> Result<()> {
+    use raptrix_cim_arrow::patch_metadata_computational_load_mode;
+
+    let original = metadata_batch()?;
+    let enabled = patch_metadata_computational_load_mode(&original, Some(true))?;
+    let flag = enabled
+        .column_by_name("computational_load_mode")
+        .unwrap()
+        .as_any()
+        .downcast_ref::<BooleanArray>()
+        .unwrap();
+    assert!(flag.is_valid(0) && flag.value(0));
+    assert_eq!(
+        patch_metadata_computational_load_mode(&enabled, None)?,
+        original
+    );
+    Ok(())
+}
+
 fn buses_batch() -> Result<RecordBatch> {
     let schema = buses_schema();
     RecordBatch::try_new(
@@ -500,7 +494,7 @@ fn branches_batch() -> Result<RecordBatch> {
     let schema = branches_schema();
     let n = 3;
     RecordBatch::try_new(
-        Arc::new(schema.clone()),
+        Arc::new(schema),
         vec![
             Arc::new(Int32Array::from(vec![1, 2, 3])) as _,
             Arc::new(Int32Array::from(vec![10, 20, 47])) as _,
@@ -516,28 +510,16 @@ fn branches_batch() -> Result<RecordBatch> {
             Arc::new(Float64Array::from(vec![120.0, 120.0, 120.0])) as _,
             Arc::new(BooleanArray::from(vec![true, true, true])) as _,
             new_null_array(&DataType::Int32, n),
-            n_dict_u32(&["L1", "L2", "L3"]),
+            n_dict(&["L1", "L2", "L3"]),
             Arc::new(Float64Array::from(vec![138.0, 138.0, 138.0])) as _,
             Arc::new(Float64Array::from(vec![138.0, 138.0, 138.0])) as _,
-            new_null_array(schema.field(17).data_type(), n),
-            new_null_array(schema.field(18).data_type(), n),
-            new_null_array(&DataType::Float64, n),
-            new_null_array(&DataType::Float64, n),
-            new_null_array(&DataType::Float64, n),
-            new_null_array(&DataType::Float64, n),
-            new_null_array(&DataType::Float64, n),
-            new_null_array(schema.field(24).data_type(), n),
             new_null_array(&DataType::Int32, n),
             new_null_array(&DataType::Int32, n),
             new_null_array(&DataType::Utf8, n),
-            new_null_array(&DataType::Boolean, n),
-            new_null_array(&DataType::Boolean, n),
-            new_null_array(&DataType::Boolean, n),
-            new_null_array(&DataType::Boolean, n),
-            new_null_array(&DataType::Float64, n),
-            new_null_array(&DataType::Float64, n),
-            new_null_array(&DataType::Float64, n),
-            new_null_array(&DataType::Float64, n),
+            Arc::new(Float64Array::from(vec![Some(0.001), Some(0.0), None])),
+            Arc::new(Float64Array::from(vec![Some(-0.01), Some(0.0), None])),
+            Arc::new(Float64Array::from(vec![Some(0.002), Some(0.0), None])),
+            Arc::new(Float64Array::from(vec![Some(0.02), Some(0.0), None])),
         ],
     )
     .context("branches batch")
@@ -592,7 +574,7 @@ fn loads_batch() -> Result<RecordBatch> {
             new_null_array(&DataType::Float64, 1),
             new_null_array(&DataType::Float64, 1),
             new_null_array(&DataType::Float64, 1),
-            n_dict_u32(&["Load 20"]),
+            one_dict("Load 20"),
             new_null_array(&DataType::Utf8, 1),
         ],
     )
@@ -614,6 +596,82 @@ fn shunts_batch() -> Result<RecordBatch> {
     .context("shunts batch")
 }
 
+// Two connectivity nodes at bus 47 are joined by the modeled breaker.
+fn add_breaker_detail(tables: &mut HashMap<&'static str, RecordBatch>) -> Result<()> {
+    let breaker = one_dict("SW_SYNTH_1");
+    let kind = one_dict("breaker");
+    let closed: ArrayRef = Arc::new(BooleanArray::from(vec![false]));
+    let bus: ArrayRef = Arc::new(Int32Array::from(vec![47]));
+    tables.insert(
+        "node_breaker_detail",
+        RecordBatch::try_new(
+            Arc::new(raptrix_cim_arrow::node_breaker_detail_schema()),
+            vec![
+                breaker.clone(),
+                kind.clone(),
+                bus.clone(),
+                bus.clone(),
+                one_dict("CN-A"),
+                one_dict("CN-B"),
+                closed.clone(),
+                closed.clone(),
+                Arc::new(BooleanArray::from(vec![true])),
+            ],
+        )?,
+    );
+    tables.insert(
+        "switch_detail",
+        RecordBatch::try_new(
+            Arc::new(raptrix_cim_arrow::switch_detail_schema()),
+            vec![
+                breaker,
+                one_dict("Bus 47 tie"),
+                kind,
+                closed.clone(),
+                closed,
+                Arc::new(BooleanArray::from(vec![true])),
+            ],
+        )?,
+    );
+    tables.insert(
+        "connectivity_nodes",
+        RecordBatch::try_new(
+            Arc::new(raptrix_cim_arrow::connectivity_nodes_schema()),
+            vec![
+                n_dict(&["CN-A", "CN-B"]),
+                n_dict(&["uuid-bus-47", "uuid-bus-47"]),
+                Arc::new(Int32Array::from(vec![47, 47])),
+            ],
+        )?,
+    );
+    let schema = raptrix_cim_arrow::connectivity_groups_schema();
+    let DataType::List(item) = schema
+        .field_with_name("connectivity_node_mrids")?
+        .data_type()
+    else {
+        anyhow::bail!("connectivity_node_mrids must be a list");
+    };
+    let nodes = ListArray::new(
+        item.clone(),
+        OffsetBuffer::from_lengths([2usize]),
+        Arc::new(StringArray::from(vec!["CN-A", "CN-B"])),
+        None,
+    );
+    tables.insert(
+        "connectivity_groups",
+        RecordBatch::try_new(
+            Arc::new(schema),
+            vec![
+                bus,
+                one_dict("uuid-bus-47"),
+                Arc::new(nodes),
+                Arc::new(Int32Array::from(vec![2])),
+            ],
+        )?,
+    );
+    Ok(())
+}
+
 fn write_demo(path: &std::path::Path) -> Result<()> {
     let mut table_batches: HashMap<&'static str, RecordBatch> = all_table_schemas()
         .into_iter()
@@ -625,10 +683,47 @@ fn write_demo(path: &std::path::Path) -> Result<()> {
     table_batches.insert(TABLE_GENERATORS, generators_batch()?);
     table_batches.insert(TABLE_LOADS, loads_batch()?);
     table_batches.insert(TABLE_FIXED_SHUNTS, shunts_batch()?);
+    add_breaker_detail(&mut table_batches)?;
     table_batches.insert(TABLE_CONTINGENCIES, demo_contingencies()?);
     table_batches.insert(TABLE_PROTECTION_CONTINGENCIES, protection_batch()?);
-    table_batches.insert(TABLE_TOPOLOGY_CHANGES, topology_batch()?);
+    let topology = topology_batch()?;
+    let audit = RecordBatch::try_new(
+        Arc::new(model_upgrade_audit_schema()),
+        vec![
+            Arc::new(Int32Array::from(vec![8])),
+            one_dict("model_alignment"),
+            topology.column_by_name("affected_bus_ids").unwrap().clone(),
+            Arc::new(StringArray::from(vec![
+                "Adjusted synthetic planning assumption",
+            ])),
+            one_params_map("delta_mw", 1.0)?,
+            one_dict("Model_Alignment"),
+            one_dict("Planning_Study_Prep"),
+        ],
+    )?;
+    table_batches.insert("model_upgrade_audit", audit);
+    table_batches.insert(TABLE_TOPOLOGY_CHANGES, topology);
     table_batches.insert(TABLE_CONTINGENCY_SEQUENCES, demo_sequences()?);
+    let stamps = [
+        None,
+        Some(vec![]),
+        Some(vec!["Study A".into(), "001".into()]),
+    ]
+    .into_iter()
+    .enumerate()
+    .map(|(index, tags)| FacilityMembershipStamp {
+        branch_id: Some(index as i32 + 1),
+        is_secured: Some(index != 1),
+        tags,
+        ..Default::default()
+    })
+    .collect::<Vec<_>>();
+    let refs = table_batches
+        .iter()
+        .map(|(&name, batch)| (name, batch))
+        .collect();
+    let memberships = apply_facility_membership_stamps(&refs, &stamps)?;
+    table_batches.insert("facility_memberships", memberships);
 
     write_root_rpf(
         path,
@@ -637,6 +732,10 @@ fn write_demo(path: &std::path::Path) -> Result<()> {
             include_protection_contingencies: true,
             include_topology_changes: true,
             include_contingency_sequences: true,
+            include_facility_memberships: true,
+            include_model_upgrade_audit: true,
+            include_node_breaker_detail: true,
+            include_connectivity_groups: true,
             ..Default::default()
         },
     )
@@ -669,7 +768,12 @@ fn v014_funnel_demo_round_trips_all_new_columns() -> Result<()> {
         .map(|(_, b)| b)
         .context("contingencies")?;
     assert_eq!(conting.num_rows(), 10);
-    assert_eq!(conting.schema().fields().len(), 10);
+    assert_eq!(conting.num_columns(), 4);
+    assert!(
+        !tables
+            .iter()
+            .any(|(name, _)| name == "contingency_outcomes")
+    );
     assert_every_column_has_a_value(conting, TABLE_CONTINGENCIES);
 
     let decoded = raptrix_cim_arrow::read_contingencies_batch(conting)?;
@@ -685,12 +789,12 @@ fn v014_funnel_demo_round_trips_all_new_columns() -> Result<()> {
     assert_eq!(tower.elements.len(), 2);
     assert_eq!(tower.tpl_category.as_deref(), Some("P7"));
     assert_eq!(tower.reserved, Some(true));
-    let analysis = decoded
+    let protection = decoded
         .iter()
         .find(|r| r.contingency_id == "BF_BUS47")
         .context("BF")?;
-    assert_eq!(analysis.risk_score, Some(0.91));
-    assert_eq!(analysis.recovery_time_min, Some(12.0));
+    assert_eq!(protection.tpl_category.as_deref(), Some("P4"));
+    assert_eq!(protection.reserved, Some(true));
     let untagged = decoded
         .iter()
         .find(|r| r.contingency_id == "SHUNT_47")
@@ -759,6 +863,38 @@ fn v014_funnel_demo_round_trips_all_new_columns() -> Result<()> {
         .map(|(_, b)| b)
         .context("topology")?;
     assert_every_column_has_a_value(topo, TABLE_TOPOLOGY_CHANGES);
+    assert!(topo.column_by_name("change_source").is_none());
+    let by_name: HashMap<_, _> = tables
+        .iter()
+        .map(|(name, batch)| (name.as_str(), batch))
+        .collect();
+    assert_every_column_has_a_value(by_name["model_upgrade_audit"], "model_upgrade_audit");
+    assert_eq!(by_name["connectivity_groups"].num_rows(), 1);
+    assert_eq!(by_name["connectivity_nodes"].num_rows(), 2);
+    let tags = by_name["facility_memberships"]
+        .column_by_name("tags")
+        .unwrap()
+        .as_any()
+        .downcast_ref::<ListArray>()
+        .unwrap();
+    assert!(tags.is_null(0));
+    assert!(tags.is_valid(1) && tags.value(1).is_empty());
+    let values = tags.value(2);
+    let values = values.as_any().downcast_ref::<StringArray>().unwrap();
+    assert_eq!(
+        values.iter().collect::<Vec<_>>(),
+        [Some("Study A"), Some("001")]
+    );
+    let ends = by_name[TABLE_BRANCHES]
+        .column_by_name("b_from")
+        .unwrap()
+        .as_any()
+        .downcast_ref::<Float64Array>()
+        .unwrap();
+    assert_eq!(
+        ends.iter().collect::<Vec<_>>(),
+        [Some(-0.01), Some(0.0), None]
+    );
 
     let buses = tables
         .iter()
@@ -774,6 +910,16 @@ fn v014_funnel_demo_round_trips_all_new_columns() -> Result<()> {
     assert_eq!(gens.num_rows(), 1);
 
     let meta = rpf_file_metadata(&tmp_path)?;
+    assert_eq!(meta["raptrix.features.facility_memberships"], "true");
+    assert_eq!(meta["raptrix.features.model_upgrade_audit"], "true");
+    assert_eq!(meta["raptrix.features.connectivity_groups"], "true");
+    assert!(!meta.contains_key("raptrix.features.contingency_outcomes"));
+    assert!(!meta.contains_key("rpf.rows.contingency_outcomes"));
+    assert!(!meta.contains_key("raptrix.features.dc_converters"));
+    assert_eq!(
+        meta.get("rpf.rows.dc_converters").map(String::as_str),
+        Some("0")
+    );
     assert_eq!(
         meta.get("raptrix.features.contingency_sequences"),
         Some(&"true".to_string())

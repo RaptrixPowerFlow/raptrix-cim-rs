@@ -24,13 +24,14 @@ Quick start:
 cargo run --release -- convert --input-dir cgmes_case/ --output case.rpf
 ```
 
+**Upgrading?** This checkout targets RPF `v0.14.7` only. [Re-emit older cases](MIGRATION.md) from their authoritative inputs. Changing the version stamp does not migrate the data.
+
 ## Precompiled Releases
 
-Most users should start with precompiled binaries instead of building from source.
+Choose a binary that supports your case format. Build from this checkout to test the candidate before matching binaries are published.
 
 - Latest binaries: [GitHub Releases](https://github.com/RaptrixPowerFlow/raptrix-cim-rs/releases)
 - Current release targets: Windows x86_64, Linux x86_64, macOS arm64 (Apple Silicon)
-- Use source builds only when you need local development changes or custom tooling integration.
 
 ![License: MPL-2.0](https://img.shields.io/badge/License-MPL%202.0-brightgreen.svg)
 MPL 2.0 - free to use, modify, and distribute.
@@ -79,11 +80,11 @@ This repository is now a Cargo workspace with two crates:
 - `raptrix-cim-rs`: CIM-specific parsing, CGMES profile resolution, row mapping, and the production CLI
 - `raptrix-cim-arrow`: shared canonical Arrow schema definitions, metadata constants, root `.rpf` Arrow IPC assembly, and generic `.rpf` inspection helpers
 
-That split keeps the locked RPF contract in one reusable place so future converters such as `raptrix-psse-rs` can depend on the same crate and produce byte-compatible artifacts without copying schema or file IO code.
+That split lets other converters use the same contract without copying schema or file I/O code.
 
 ## Current Capabilities
 
-raptrix-cim-rs is production-ready against the full ENTSO-E CGMES v3.0 conformity suite. All 11 test cases pass at 100% across four output variants in the release binary.
+The regression suite uses public ENTSO-E CGMES v3.0 conformity cases. See the [required regression gate](#required-regression-gate) for release validation.
 
 ### CIM-First Positioning (US + EU)
 
@@ -104,6 +105,7 @@ This project is CIM-first and IEC 61970-native for both North American and Europ
 | SSH | Steady-state hypothesis: generator dispatch, load targets, shunt switching state |
 | DY | Dynamics model parameters: GENROU, GENCLS, and SYNC_MACHINE_EQ for synchronous machines |
 | DL | IEC 61970-453 diagram layout objects and diagram points |
+| GL | Geographical location data for bus coordinates |
 
 Profiles beyond EQ are optional — any subset can be provided and missing profiles are silently skipped.
 
@@ -113,25 +115,21 @@ Profiles beyond EQ are optional — any subset can be provided and missing profi
 | --- | --- | --- |
 | Topological | *(default)* | Bus IDs collapse to TP TopologicalNode for solver interoperability |
 | Connectivity detail | `--connectivity-detail` | Granular ConnectivityNode bus mapping; emits optional `connectivity_groups` table |
-| Node-breaker | `--connectivity-detail --node-breaker` | Adds switch-topology detail tables for operational and viewer workflows |
+| Node-breaker | `--node-breaker` | Adds switch-topology detail and available connectivity groups; combine with `--connectivity-detail` for granular buses |
 
-### Output tables (schema contract v0.14.6)
+### Output tables (schema contract v0.14.7)
 
-**18 canonical tables (always emitted):** `metadata`, `buses`, `branches`, `multi_section_lines`, `dc_lines_2w`, `generators`, `loads`, `fixed_shunts`, `switched_shunts`, `switched_shunt_banks`, `transformers_2w`, `transformers_3w`, `areas`, `zones`, `owners`, `contingencies`, `interfaces`, `dynamics_models`
+**19 required tables in writer order:** `metadata`, `buses`, `branches`, `multi_section_lines`, `dc_lines_2w`, `generators`, `loads`, `fixed_shunts`, `switched_shunts`, `switched_shunt_banks`, `transformers_2w`, `transformers_3w`, `areas`, `zones`, `owners`, `contingencies`, `interfaces`, `dynamics_models`, `dc_converters`.
 
-**Optional tables (emitted on demand):**
+`dc_converters` must be present even with zero rows. It has no feature flag. Readers resolve root tables by name and use `rpf.rows.*` to exclude Arrow padding.
 
-- `connectivity_groups` — with `--connectivity-detail`
-- `node_breaker_detail`, `switch_detail`, `connectivity_nodes` — with `--node-breaker`
-- `diagram_objects`, `diagram_points` — when DL profile is present (suppress with `--no-diagram`)
-- `buses_solved`, `generators_solved`, `switched_shunts_solved` — when `case_mode = solved_snapshot` (v0.8.5+)
-- `facts_devices`, `facts_solved` — optional FACTS extension tables (v0.8.6+)
-- `computational_load_profiles` — optional computational-load extension table (v0.10.0+; API `WriteOptions.emit_computational_load_profiles`)
-- `remedial_action_schemes` — optional canonical RAS/SPS table (v0.12.1+; API `RootWriteOptions.include_remedial_action_schemes`)
-- `contingency_island_analysis` — optional contingency topology filter audit rows (v0.12.1+; API `RootWriteOptions.include_contingency_island_analysis`)
-- `protection_contingencies`, `topology_changes` — legacy compatibility tables (v0.11.0); optional when enabled; deprecated for new RAS writes
-- `contingency_sequences` — optional sequential N-1-1 pairs (v0.14.0+; API `RootWriteOptions.include_contingency_sequences`)
-- `dc_converters` — per-end DC terminals (v0.14.4+; emitted on every file, zero rows when the case has none; API `RootWriteOptions.include_dc_converters`, default true)
+**Optional tables across the shared contract:** `convert` produces a planning case. Some tables are supplied by other converters, authoring tools or a solver. Optional features describe actual logical rows, not requested options.
+
+- Connectivity and layout: `connectivity_groups` with `--connectivity-detail` or `--node-breaker` when populated; `node_breaker_detail`, `switch_detail`, `connectivity_nodes` with `--node-breaker`; `diagram_objects`, `diagram_points` from DL unless suppressed with `--no-diagram`.
+- Network and study inputs: `facts_devices` (sole FACTS input), `computational_load_profiles`, `facility_memberships` (equipment flags and tags), `scenario_context` (including advisory data).
+- Contingencies and protection: `contingency_sequences`, `contingency_island_analysis`, `protection_contingencies`, `topology_changes` (post-event deltas), `remedial_action_schemes` (canonical RAS/SPS).
+- Baseline lineage and upgrade records: `sal_provenance`, `model_upgrade_audit`.
+- Solver results: `buses_solved`, `generators_solved`, `switched_shunts_solved`, `facts_solved`, `q_limits_solved`, `feasibility_certificate_buses`, `contingency_outcomes`. Keep outcomes out of planning files.
 
 RAS safety note: all public examples in this repository use synthetic demonstration data only. No CEII, utility identifiers, or protected topology data are included.
 
@@ -143,7 +141,7 @@ RAS safety note: all public examples in this repository use synthetic demonstrat
 | Strict | `--detached-island-policy strict` | Aborts if any detached island is found |
 | Prune | `--detached-island-policy prune-detached` | Silently removes detached islands before writing |
 
-### Tested CGMES v3.0 conformity cases (44/44 release variants passing)
+### CGMES v3.0 conformity case examples
 
 | Case | Profiles | Notes |
 | --- | --- | --- |
@@ -159,12 +157,11 @@ RAS safety note: all public examples in this repository use synthetic demonstrat
 
 ## Data Contract (Locked)
 
-- Current schema contract: **v0.14.6** (CGMES 3.0+ only). Writers emit `v0.14.6`. Readers accept `v0.14.6` / `0.14.6` and `v0.14.5` / `0.14.5`. v0.14.6 adds eight trailing nullable computational-load screening columns. v0.14.5 files pad those columns null. The v0.14.5 dynamics vocabulary (`p1`..`pN`, `WTTQA1` `pwr1`..`pwr4`) stays locked. Re-export v0.14.4 files. CIM leaves the new shunt and load fields null.
-- Canonical source: raptrix-cim-arrow/src/schema.rs
-- Contract policy and semantics: docs/schema-contract.md
+- Canonical source: [raptrix-cim-arrow/src/schema.rs](raptrix-cim-arrow/src/schema.rs)
+- Contract policy and semantics: [docs/schema-contract.md](docs/schema-contract.md)
 - Plain-English field guide: [docs/rpf-field-guide.md](docs/rpf-field-guide.md)
 - Case health inspection model: [docs/rpf-case-health.md](docs/rpf-case-health.md)
-- Cross-repo propagation workflow: docs/release-sync-workflow.md
+- Cross-repo propagation workflow: [docs/release-sync-workflow.md](docs/release-sync-workflow.md)
 - **CGMES Ingest Target**: v3.0+ and later only (complete merged profiles; auto-detect and explicit mode supported)
 
 This repository is the source of truth for the RPF file standard. The canonical wire contract lives in `docs/schema-contract.md` and `raptrix-cim-arrow/src/schema.rs`, with `docs/rpf-field-guide.md` as the human-readable companion.
@@ -173,43 +170,16 @@ RPF standardization here is intentional: it enables direct CIM-to-powerflow inte
 
 ### Versioning Policy
 
-Raptrix uses split versioning by design: schema contract version and crate release version evolve independently. The file-format contract is at schema **`v0.14.6`** and the converter crate release is **`0.7.7`**.
+The file-format contract is at schema **`v0.14.7`** while the converter crate release is **`0.8.0`**. Both workspace crates move together. Schema numbering is independent.
 
-Readers in this repository accept `v0.14.6` / `0.14.6` and `v0.14.5` / `0.14.5`. Older stamps must be re-emitted.
+This is a **breaking pre-freeze exception**. Readers accept only `v0.14.7` or `0.14.7`. Writers always emit `v0.14.7` with one canonical layout per table. No older file, snapshot dialect or type coercion is supported. `v0.15.0` remains reserved for the external freeze.
 
-**v0.14.6**: trailing nullable computational-load screening fields (`it_pe_fraction`, `cooling_fraction`, `cooling_trip_v_pu`, `multi_sag_count`, `multi_sag_window_s`, `envelope_preset`, `model_verified_unix`, `qualified_change_pending`). `envelope_preset` is an open tag. Reference tags are `nerc_prc_029_2026`, `pjm_att_d2_2026`, `ercot_nogrr_282_2026`, and `wecc_llb_2026`.
+- Keep per-unit `g_from`, `b_from`, `g_to`, `b_to` on `branches` only, separate from bus shunts and total charging `branches.b_shunt`. Preserve null versus zero and retain inactive end values.
+- Use `Dictionary(Int32, Utf8)` for name dictionaries and stable, nonblank `shunt_id` values shared by switched shunts, banks and solved rows. Join by decoded value.
+- Timestamps use UTC microseconds, including `computational_load_profiles.model_verified_utc`. Duration units are unchanged.
+- See [MIGRATION.md](MIGRATION.md) for identity rules, sidecar ownership and solver patch behavior. See [CHANGELOG.md](CHANGELOG.md) for historical schema versions and their former compatibility policies.
 
-**v0.14.5**: same tables and columns as v0.14.4. Locked dynamics parameter names. `WTTQA1` breakpoints are `pwr1`..`pwr4`. Positional keys are `p1`..`pN`. Still readable.
-
-**v0.14.4**: `dc_converters` plus trailing nullable branch-end shunts and computational-load frequency / restore / requirement fields. `p_setpoint_mw` stays rectifier DC power. See [docs/dc-and-shunt-ends-0.14.4.md](docs/dc-and-shunt-ends-0.14.4.md). Current readers reject this stamp.
-
-**v0.14.3**: Trailing nullable `switched_shunts.shunt_control_mode` (`locked` / `discrete_voltage` / `continuous_voltage`) and `regulated_bus_id` (null = local). CIM / PSLF leave both null. MODSW ≥ 3 → null + `unknown_modsw`. Do not conflate with file-level `default_shunt_control_mode`.
-
-**v0.14.2**: Trailing nullable tap / PST control on `transformers_2w` / `transformers_3w` (`tap_min`, `tap_max`, `tap_limit_unit`, `n_positions`, `tap_step`, `tap_control_mode`, `regulated_bus_id`, `operation_time_min`). 3W is H-winding / COD1 only. COD 0 → all eight null. `tap_control_mode` is not `branches.control_mode`. Do not infer a step from a static tap. CIM converters leave these null.
-
-**v0.14.1**: Trailing nullable `is_secured` / `is_bes` / `is_bps` / `is_bptf` on `branches`, `transformers_2w`, `transformers_3w`, `multi_section_lines`. Identity is `mrid` / `branch_id` / terminals+ckt — never a vector index. Converters leave flags null.
-
-**v0.14.0**: Adds trailing nullable `contingencies.tpl_category` / `reserved` and optional `contingency_sequences` for portable N-1-1 pairs. Canonical generator-trip token is `gen_trip`. 0.13.x files remain readable without re-export.
-
-**v0.12.5**: Adds nullable trailing `buses.latitude` / `buses.longitude` (WGS84 degrees) populated from CIM GL `Location`/`PositionPoint` when a GL profile is supplied. Line-route Locations resolve to from/to buses via Terminal endpoints. v0.12.4 files remain readable without re-export (readers null-pad missing geo columns).
-
-**v0.12.4**: Adds optional `q_limits_solved` and `feasibility_certificate_buses` tables, switches generic readers to name-based root-table matching with tolerant nested-type comparison, and documents snapshot read dialects for `multi_section_lines`, `dc_lines_2w`, `switched_shunt_banks`, and `generators_solved`. v0.12.3 and earlier supported files remain readable without re-export.
-
-**v0.12.3**: Adds nullable baseline provenance fields on `metadata` and nullable `change_source` / `applied_phase` dictionary columns on optional `topology_changes`. v0.12.2 files remain readable without re-export.
-
-**v0.12.2**: Adds nullable `mrid` columns on `branches`, `generators`, `transformers_2w`, and `transformers_3w` for stable CIM-compatible equipment identifiers, plus metadata `rpf.mrid_support=v1`. Downstream tools should prefer `mrid` for equipment_id mapping.
-
-**v0.12.1**: Unifies optional canonical `remedial_action_schemes` with optional `contingency_island_analysis` (topology filter audit rows), plus metadata `raptrix.features.remedial_action_schemes`, `raptrix.features.contingency_island_analysis`, and `rpf.ras.schema_mode=canonical_v12` when RAS rows are emitted.
-
-**v0.11.0**: Adds optional protection-informed contingency tables (`protection_contingencies`, `topology_changes`), the `protection_event` element-type token, and the `rpf.protection.fidelity` metadata key — additive and backward-compatible with v0.10.0.
-**v0.9.1**: Adds optional `loads` ZIP fidelity fields (`p_i_pu`, `q_i_pu`, `p_y_pu`, `q_y_pu`) while preserving existing `p_pu`/`q_pu` constant-power semantics and required table shape.
-**v0.9.0**: Removes `ibr_devices` table (IBRs unified into `generators` via `is_ibr`), adds operational-outcome columns to `contingencies`, adds analysis-readiness fields to `metadata`, and introduces the optional `scenario_context` table.
-
-To keep crate and documentation versions consistent, use the version sync helper:
-
-- `./scripts/sync-versions.ps1 -Version 0.4.1`
-- `./scripts/pre-release-check.ps1` (runs version sync, fmt check, cargo check, and tests)
-- CI also enforces this via `.github/workflows/version-consistency.yml`.
+Run `./scripts/sync-versions.ps1 -Check` to check version consistency. For a version bump, follow the [release workflow](docs/release-sync-workflow.md) so the previous changelog entry stays intact.
 
 For third-party implementers, [docs/schema-contract.md](docs/schema-contract.md) is the authoritative reader/writer contract. It now documents the `.rpf` Arrow IPC container layout, canonical root column ordering, row-count metadata trimming rules, optional table detection, and full column/type references needed to build a compatible parser.
 
@@ -220,7 +190,7 @@ Key lock points now documented and enforced:
 - expanded transformer detail (2w and 3w)
 - explicit dynamics_models table
 - tightened contingencies element payload
-- solved-results contingency scoping field (contingency_id)
+- `contingency_outcomes` joined to `contingencies` by `contingency_id`
 - shared root Arrow IPC assembly and validation via `raptrix-cim-arrow`
 
 ## How It Works
@@ -240,11 +210,11 @@ High-level pipeline:
 
 - Topological by default: solver-facing bus IDs are collapsed to TP TopologicalNode for interoperability with common power-flow toolchains.
 - Connectivity preserved optionally: `--connectivity-detail` keeps granular bus mapping and emits `connectivity_groups` so ML and detailed contingency workflows can reconstruct split-bus structure.
-- Optional node-breaker support: `--node-breaker` emits additive node-breaker detail tables for operational/viewer fidelity while default ingest stays strict core tables only for maximum zero-copy speed.
+- Optional node-breaker support: `--node-breaker` includes available switch detail and connectivity groups without changing the selected bus resolution.
 - Contingency derivation: when switch/open-state data is available, contingency rows are derived from switch state payloads; split-bus `split_bus` placeholder elements are still emitted when TP groups indicate multi-node topological buses.
 - Voltage provenance: bus and branch-side nominal kV columns are now emitted when CGMES `BaseVoltage` joins are available, so downstream tools can reason about base voltage without reverse-parsing names.
 - Contingency identity: contingency elements now carry generic `equipment_kind` and `equipment_id` fields for switch and split-bus workflows that do not map cleanly to branch/gen/load IDs.
-- Nullability policy: the new 0.7 voltage and contingency identity fields are nullable by design when the source CIM payload cannot support an honest value; the writer should emit null rather than fabricate semantics.
+- Nullability policy: preserve unknown optional values as null. Required nominal voltages must be finite and positive.
 - Dynamics derivation: when DY profile models are present, `dynamics_models` is populated from DY-linked equipment references and numeric model parameters; when DY is partial, unmatched generators fall back to EQ `SynchronousMachine` parameters (`H`, `xd_prime`, `D`, `mbase_mva`) with inferred `model_type` (`GENROU`, `GENCLS`, or `SYNC_MACHINE_EQ`). If no generator-linked dynamics can be built, a placeholder row is emitted and marked via metadata.
 - Dynamics extensibility for Studio: `dynamics_models.model_type` is intentionally open-string so Studio can add new non-CIM models. Use a namespaced identifier such as `raptrix.smart_valve.v1` and keep parameters in `dynamics_models.params` as stable numeric key/value pairs.
 - Benchmark note: on SmallGrid-scale datasets this merge substantially reduces bus count versus raw ConnectivityNode granularity and improves solve-stage matrix dimensions.
@@ -269,9 +239,9 @@ Stay on these pins until a reader or writer change requires a move:
 
 There is no `parquet` crate dependency. Raptrix does not read or write Parquet case files. A string `parquet-cpp-arrow version 25.0.1` inside the PyArrow `arrow.dll` is how that wheel identifies its Arrow C++ build. It is not a second product library.
 
-## Performance Snapshot
+## Historical performance snapshot
 
-Release-mode local benchmarks (WSL2 Ubuntu, optimized build, April 23 2026):
+These local benchmarks (WSL2 Ubuntu, optimized build, April 23 2026) predate the 19-table contract. They are not results for the current candidate.
 
 Parser fragment throughput (`cargo test --release benchmark_fragment_parse_speed -- --nocapture`):
 
@@ -291,20 +261,18 @@ These are local engineering reference numbers, not vendor comparison claims. Use
 
 ## Project Layout
 
-- raptrix-cim-arrow/src/schema.rs: v0.9.1 table schemas, metadata constants, and schema registry helpers
+- raptrix-cim-arrow/src/schema.rs: table schemas, metadata constants, and schema registry helpers
 - raptrix-cim-arrow/src/io.rs: generic root `.rpf` assembly, validation, readback, and summary helpers
 - src/models: CIM data structures and traits
 - src/parser.rs: parse helpers and EQ-to-branch mapping
 - src/rpf_writer.rs: CIM-specific mapping from parsed CGMES content into canonical table batches
+- `src/main.rs`: production CLI for CGMES-to-RPF conversion
+- `src/test_utils.rs`: test-only path helper for external CGMES data
+- `tests/integration_parse.rs`: ignored live-data integration test
 
-### Contract Design Rationale (short)
+### Historical schema notes (v0.8.2–v0.9.1)
 
-v0.9.1 continues the design decision to treat modern-grid constructs (IBRs, DERs,
-advanced flow-control devices, and DC workflows) as first-class components of the RPF interchange.
-This README points to `docs/schema-contract.md` for full normative rationale and
-required writer obligations.
-
-### Locked contract v0.9.x notable fields
+These entries describe earlier formats, not current field locations, types or reader rules. Use the [schema contract](docs/schema-contract.md) for implementation.
 
 - v0.9.1 additions:
   - `loads` table: additive nullable ZIP fidelity fields (`p_i_pu`, `q_i_pu`, `p_y_pu`, `q_y_pu`)
@@ -352,9 +320,6 @@ required writer obligations.
   - `equipment_kind`
   - `equipment_id`
 - Existing `buses.name` remains required and now prioritizes CIM human-readable names with deterministic fallback.
-- `src/main.rs`: production CLI for CGMES-to-RPF conversion
-- `src/test_utils.rs`: test-only path helper for external CGMES data
-- `tests/integration_parse.rs`: ignored live-data integration test
 
 ## CLI Usage
 
@@ -387,7 +352,7 @@ Inspect an existing `.rpf` file with root metadata and feature flags:
 
 - `cargo run --release -- view --input case.rpf --verbose`
 
-The CLI requires `--output` to end with `.rpf`. In auto-detect mode it recursively scans the provided directory for XML/RDF files and matches filenames to `EQ`, `TP`, `SV`, `SSH`, and `DY` profile tokens case-insensitively; `EQ` must be present.
+The CLI requires `--output` to end with `.rpf`. Auto-detection recursively scans the directory for XML/RDF files and selects the first match for each of `EQ`, `EQBD`, `TP`, `SV`, `SSH`, `DY`, `DL` and `GL` case-insensitively. `EQ` must be present.
 
 ## First Working `.rpf` (Generate + View)
 
@@ -403,14 +368,11 @@ The `view` command prints table-by-table row counts for quick import checks in `
 
 Use `--verbose` when validating interoperability because it also prints the root Arrow IPC metadata entries, including `raptrix.version`, `raptrix.features.node_breaker`, `raptrix.features.contingencies_stub`, `raptrix.features.dynamics_stub`, and `rpf.rows.*` logical row counts used by compliant external parsers.
 
-## `enhance` — patch a `.rpf` with a JSON spec (v0.6.1+)
+## `enhance` — edit a current `.rpf` with a JSON spec
 
-Pure-authoring patch of an existing v0.13.x / v0.14.0 `.rpf`: apply a small JSON spec that adds/replaces
-`computational_load_profiles` rows and, optionally, `dynamics_models` rows, then write a new
-`.rpf`. Every other table (buses, branches, generators, contingencies, node-breaker/diagram/FACTS/
-RAS extensions, etc.) is preserved unchanged. No schema is invented — it's built entirely on the
-locked `raptrix-cim-arrow` contract (`read_rpf_tables`, `build_computational_load_profiles_batch`,
-`patch_metadata_computational_load_mode`, `write_root_rpf_with_metadata`).
+Use `enhance` on a `v0.14.7` case to replace computational-load profiles or dynamics rows,
+overlay facility memberships or adjust loads. Unedited tables, including sidecars, pass through.
+This command neither upgrades old files nor solves the edited case.
 
 - `cargo run --release -- enhance --input case.rpf --spec enhance.json --output case_enhanced.rpf`
 
@@ -451,19 +413,17 @@ Spec shape (see `enhance --help` for the full rule set):
 - Omitting `dynamics_models` preserves the input's existing table unchanged; including it fully
   replaces it. Each row needs `bus_id`, `gen_id`, `model_type`; `params` and `classical_params`
   default to empty/absent.
-- `metadata.computational_load_mode` is set to `true` automatically once the resolved
-  `computational_load_profiles` table is non-empty, unless the spec's top-level
-  `computational_load_mode` explicitly overrides it.
+- Specify `model_verified_utc` as integer microseconds since the Unix epoch in JSON, or leave it null.
+- Replacing profiles enables `metadata.computational_load_mode` for a nonempty table and clears it for an empty one. Unrelated edits preserve the input mode. A top-level `computational_load_mode` overrides the default.
+- `facility_membership` applies sparse overlays to `facility_memberships`. For example, `{"branch_id":42,"is_bes":false,"tags":[]}` explicitly clears the tag list and leaves other flags unchanged.
+- `load_overrides` changes load rows and updates the affected bus injection schedules.
 
 ## Library Usage
 
 Use the CIM converter directly from Rust:
 
 ```rust
-use raptrix_cim_rs::{
-    write_complete_rpf_with_options,
-    rpf_writer::{WriteOptions, CaseMode},
-};
+use raptrix_cim_rs::{WriteOptions, write_complete_rpf_with_options};
 
 fn convert_planning(eq_path: &str, output_path: &str) -> anyhow::Result<()> {
     // Default: flat-start planning case — no solved state
@@ -471,7 +431,8 @@ fn convert_planning(eq_path: &str, output_path: &str) -> anyhow::Result<()> {
         &[eq_path],
         output_path,
         &WriteOptions::default(),
-    )
+    )?;
+    Ok(())
 }
 ```
 
@@ -491,7 +452,7 @@ Use the shared contract crate when building another converter:
 use raptrix_cim_arrow::{all_table_schemas, write_root_rpf, RootWriteOptions};
 ```
 
-See MIGRATION.md for the rationale and exact ownership boundary.
+See [MIGRATION.md](MIGRATION.md) for upgrade steps and the [schema contract](docs/schema-contract.md) for table ownership.
 
 ## Running in VS Code (Beginner-Friendly)
 
@@ -507,7 +468,7 @@ VS Code task shortcut:
 
 Run all normal tests:
 
-- cargo test
+- `cargo test --workspace`
 
 Run parser throughput test with printed rates:
 
@@ -532,7 +493,7 @@ Enable `rdf:about` fallback diagnostics only when debugging parser edge cases:
 The repository includes a standalone pytest validator at `tests/inspect_rpf.py` that:
 
 - runs the CLI to generate a `.rpf` file from SmallGrid EQ input
-- validates one canonical root IPC batch with all 18 required struct columns
+- checks the canonical root IPC batch (the current contract requires 19 struct columns before any optional tables)
 - verifies `raptrix.branding` and `raptrix.version` metadata
 - checks bus and branch row counts against source EQ XML topology
 - spot-checks first branch `r`/`x` values against EQ XML
@@ -546,12 +507,14 @@ Run:
 
 - `python -m pytest tests/inspect_rpf.py -q`
 
-If external data is unavailable, the test is marked/treated as ignored and skipped.
+If external data is unavailable, the test is skipped. A skip does not satisfy a required release check.
 
 ## Required Regression Gate
 
 Every non-trivial parser, mapper, schema, and writer change must run the full
-RPF matrix regression before merge.
+RPF matrix regression before merge. Before using `--clean`, preserve earlier binaries,
+inputs, settings, results and goldens separately. Generate fresh cases with the default
+ZSTD settings and compare them to the matching reference runs.
 
 One-line Cargo command:
 
@@ -601,7 +564,7 @@ Expected SmallGrid EQ location pattern:
 
 - <RAPTRIX_TEST_DATA_ROOT>\SmallGrid\SmallGrid-Merged\SmallGrid_EQ.xml
 
-If RAPTRIX_TEST_DATA_ROOT is not set, ignored integration tests can be skipped safely.
+Without `RAPTRIX_TEST_DATA_ROOT`, explicit live-data validation may be unavailable. Report missing coverage before release.
 
 Redistribution note:
 
@@ -619,8 +582,8 @@ Large model archives should stay outside the repository.
 ## Known Limits
 
 - CGMES 2.4.x is not supported; all ingest is CGMES 3.0+ only.
-- Multi-TSO cases where separate EQ files exist per authority set (e.g., MicroGrid BE + NL TSOs) require a pre-merged single EQ file or passing all files together with `--input-dir`. Auto-detect selects one EQ file per directory — use the pre-merged case directories when available.
-- BaseVoltage joins cover core equipment types; CIM models that omit BaseVoltage links may produce `unknown` labels in nominal-kV columns.
+- For multi-TSO cases with separate EQ files, supply a pre-merged EQ profile. `--input-dir` selects only one EQ file across the search tree.
+- The writer rejects missing or invalid required nominal-kV values.
 - If CGMES metadata is absent, `base_mva` and `frequency_hz` use CLI defaults (100 MVA, 60 Hz); set explicitly for non-60 Hz systems.
 - No official back-converter from RPF to PSS/E or other vendor formats; the MPL 2.0 license permits community implementations.
 
@@ -637,24 +600,13 @@ For each requested feature, open a GitHub issue with this checklist:
 
 This format makes implementation deterministic and keeps schema evolution compatible.
 
-## Recommended GitHub Documentation Structure
-
-README should remain the quick start and capability overview.
-
-For world-class maintainability, add these next:
-
-- docs/architecture.md for pipeline and design decisions
-- docs/schema-contract.md for `.rpf` Arrow IPC contracts and versioning
-- docs/roadmap.md for planned CGMES profile coverage
-- GitHub issue templates for feature requests and bug reports
-- GitHub Discussions for design trade-offs before implementation
-
 ## Documentation Index
 
-- docs/architecture.md
-- docs/schema-contract.md
-- docs/roadmap.md
-- docs/requirements-template.md
+- [Pipeline and architecture](docs/architecture.md)
+- [RPF schema contract](docs/schema-contract.md) and [field guide](docs/rpf-field-guide.md)
+- [Migration notes](MIGRATION.md) and [release workflow](docs/release-sync-workflow.md)
+- [Roadmap](docs/roadmap.md)
+- [Requirements template](docs/requirements-template.md)
 
 ## Issue Intake
 
@@ -669,6 +621,3 @@ to implementation tasks with much less ambiguity.
 Raptrix CIM-Arrow — High-performance open CIM profile by Raptrix Power
 
 Copyright (c) 2026 Raptrix Power
-
-
-

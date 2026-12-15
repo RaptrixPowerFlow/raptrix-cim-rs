@@ -178,6 +178,7 @@ fn inspect_path(path: *const c_char) -> Result<RpfCaseHealth, ()> {
 }
 
 /// Reads an `.rpf` file and returns a heap-allocated health snapshot, or `NULL` on error.
+/// Unsupported versions and noncanonical tables fail the same checks as [`inspect_rpf_file`].
 ///
 /// `path` must be a valid, NUL-terminated UTF-8 string (including on Windows).
 ///
@@ -272,7 +273,9 @@ fn path_from_c<'a>(ptr: *const c_char, label: &str) -> Result<&'a Path, ()> {
 /// Merges solver-owned tables from `patch_rpf` into `source_rpf`, writing `output_rpf`.
 ///
 /// Converter-owned tables (GIS, contingencies, RAS, diagrams, unknown enrichment, …)
-/// always come from `source_rpf`. Returns `0` on success, `-1` on error.
+/// always come from `source_rpf`. Contingency outcomes belong to a specific solve and
+/// follow the freshness rules of [`apply_rpf_patch`]. Both inputs must use the current
+/// RPF contract. Returns `0` on success, `-1` on error.
 ///
 /// # Safety
 ///

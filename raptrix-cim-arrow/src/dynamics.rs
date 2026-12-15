@@ -17,7 +17,7 @@ use arrow::array::{
     Array, ArrayRef, DictionaryArray, Float64Array, Float64Builder, Int32Array, Int32Builder,
     MapBuilder, MapFieldNames, RecordBatch, StringArray, StringBuilder, StringDictionaryBuilder,
 };
-use arrow::datatypes::{DataType, Int32Type};
+use arrow::datatypes::Int32Type;
 
 use crate::schema::{
     classical_params_struct_fields, dynamics_models_schema, perc1_params_struct_fields,
@@ -223,22 +223,17 @@ pub fn build_dynamics_models_batch(rows: &[DynamicsModelRow]) -> Result<RecordBa
 }
 
 fn dict_value_at(col: &ArrayRef, row: usize) -> Option<String> {
-    if col.is_null(row) {
-        return None;
+    let dict = col.as_any().downcast_ref::<DictionaryArray<Int32Type>>()?;
+    let values = dict.values().as_any().downcast_ref::<StringArray>()?;
+    let key = dict.key(row)?;
+    values.is_valid(key).then(|| values.value(key).to_owned())
+}
+
+fn check_schema(batch: &RecordBatch) -> Result<()> {
+    if batch.schema().fields() != dynamics_models_schema().fields() {
+        bail!("dynamics_models: expected canonical schema");
     }
-    match col.data_type() {
-        DataType::Dictionary(_, _) => {
-            let dict = col.as_any().downcast_ref::<DictionaryArray<Int32Type>>()?;
-            let values = dict.values().as_any().downcast_ref::<StringArray>()?;
-            let key = dict.key(row)?;
-            Some(values.value(key).to_string())
-        }
-        DataType::Utf8 => {
-            let arr = col.as_any().downcast_ref::<StringArray>()?;
-            Some(arr.value(row).to_string())
-        }
-        _ => None,
-    }
+    Ok(())
 }
 
 fn f64_at(col: &ArrayRef, row: usize) -> Option<f64> {
@@ -256,6 +251,7 @@ fn f64_at(col: &ArrayRef, row: usize) -> Option<f64> {
 /// (e.g. Raptrix Studio) to merge keyed edit patches into an existing table without
 /// re-serializing every unrelated row.
 pub fn read_dynamics_models_batch(batch: &RecordBatch) -> Result<Vec<DynamicsModelRow>> {
+    check_schema(batch)?;
     let bus_id = batch.column_by_name("bus_id").context("bus_id")?;
     let gen_id = batch.column_by_name("gen_id").context("gen_id")?;
     let model_type = batch.column_by_name("model_type").context("model_type")?;
@@ -290,8 +286,8 @@ pub fn read_dynamics_models_batch(batch: &RecordBatch) -> Result<Vec<DynamicsMod
             bail!("dynamics_models row {row}: bus_id must not be null");
         }
         let bus = bus_arr.value(row);
-        let gen_value = dict_value_at(gen_id, row).unwrap_or_default();
-        let mt = dict_value_at(model_type, row).unwrap_or_default();
+        let gen_value = dict_value_at(gen_id, row).context("null gen_id")?;
+        let mt = dict_value_at(model_type, row).context("null model_type")?;
 
         let mut params_out = HashMap::new();
         if !params.is_null(row) {
@@ -359,14 +355,7 @@ pub fn validate_dynamics_models_batch(
     batch: &RecordBatch,
     known_generator_keys: Option<&std::collections::HashSet<(i32, String)>>,
 ) -> Result<Vec<String>> {
-    let schema = dynamics_models_schema();
-    if batch.schema().fields().len() != schema.fields().len() {
-        bail!(
-            "dynamics_models: expected {} columns, got {}",
-            schema.fields().len(),
-            batch.schema().fields().len()
-        );
-    }
+    check_schema(batch)?;
 
     let bus_id = batch.column_by_name("bus_id").context("bus_id")?;
     let gen_id = batch.column_by_name("gen_id").context("gen_id")?;

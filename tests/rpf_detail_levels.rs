@@ -3,8 +3,9 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use anyhow::{Context, Result};
-use arrow::array::{Array, DictionaryArray, MapArray, StringArray};
+use arrow::array::{Array, DictionaryArray, Int32Array, ListArray, MapArray, StringArray};
 use arrow::datatypes::Int32Type;
+use arrow::record_batch::RecordBatch;
 use raptrix_cim_rs::arrow_schema::{
     SCHEMA_VERSION, SUPPORTED_RPF_VERSIONS, TABLE_CONNECTIVITY_GROUPS, TABLE_CONNECTIVITY_NODES,
     TABLE_DIAGRAM_OBJECTS, TABLE_DIAGRAM_POINTS, TABLE_DYNAMICS_MODELS, TABLE_NODE_BREAKER_DETAIL,
@@ -72,6 +73,19 @@ fn dictionary_value_at_int32(array: &DictionaryArray<Int32Type>, row: usize) -> 
         .expect("dictionary values should be StringArray")
         .value(value_index)
         .to_string()
+}
+
+fn table<'a>(tables: &'a [(String, RecordBatch)], name: &str) -> &'a RecordBatch {
+    &tables.iter().find(|(key, _)| key == name).unwrap().1
+}
+
+fn dict<'a>(batch: &'a RecordBatch, name: &str) -> &'a DictionaryArray<Int32Type> {
+    batch
+        .column_by_name(name)
+        .unwrap()
+        .as_any()
+        .downcast_ref::<DictionaryArray<Int32Type>>()
+        .unwrap()
 }
 
 #[test]
@@ -191,7 +205,7 @@ fn supported_external_v3_fixtures_match_expected_optional_tables() -> Result<()>
 }
 
 #[test]
-fn generated_v093_outputs_make_detail_levels_explicit() -> Result<()> {
+fn eq_without_tp_omits_empty_connectivity_groups() -> Result<()> {
     let eq_path = write_eq_fixture_with_breaker()?;
     let eq_owned = eq_path.to_string_lossy().into_owned();
     let inputs = vec![eq_owned.as_str()];
@@ -363,6 +377,8 @@ fn generated_v093_outputs_make_detail_levels_explicit() -> Result<()> {
 
     for output in [topological_output, connectivity_output, node_breaker_output] {
         let metadata = rpf_file_metadata(&output)?;
+        assert!(!metadata.contains_key("raptrix.features.connectivity_groups"));
+        assert!(!metadata.contains_key("raptrix.features.dc_converters"));
         assert_eq!(
             metadata.get("rpf_version"),
             Some(&SCHEMA_VERSION.to_string())
@@ -375,6 +391,199 @@ fn generated_v093_outputs_make_detail_levels_explicit() -> Result<()> {
     }
     let _ = fs::remove_file(eq_path);
 
+    Ok(())
+}
+
+#[test]
+fn tp_groups_follow_materialized_buses_and_switches() -> Result<()> {
+    let eq = write_eq_fixture_with_breaker()?;
+    let xml = fs::read_to_string(&eq)?.replace(
+        r##"<cim:Terminal rdf:ID="BT2"><Terminal.ConductingEquipment rdf:resource="#BR1"/><Terminal.ConnectivityNode rdf:resource="#N2"/>"##,
+        r##"<cim:ConnectivityNode rdf:ID="N3"/><cim:Terminal rdf:ID="BT2"><Terminal.ConductingEquipment rdf:resource="#BR1"/><Terminal.ConnectivityNode rdf:resource="#N3"/>"##,
+    );
+    fs::write(&eq, xml)?;
+    let tp = unique_temp_rpf_path("groups_TP").with_extension("xml");
+    fs::write(
+        &tp,
+        r##"<rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#" xmlns:cim="http://iec.ch/TC57/2013/CIM-schema-cim16#">
+<cim:TopologicalNode rdf:ID="TN1">
+  <IdentifiedObject.name>North yard</IdentifiedObject.name>
+  <TopologicalNode.BaseVoltage rdf:resource="#BV230"/>
+  <TopologicalNode.ConnectivityNodes rdf:resource="#N3"/>
+  <TopologicalNode.ConnectivityNodes rdf:resource="#N1"/>
+</cim:TopologicalNode>
+<cim:ConnectivityNode rdf:about="#N1"><ConnectivityNode.TopologicalNode rdf:resource="#TN1"/></cim:ConnectivityNode>
+<cim:ConnectivityNode rdf:about="#N2"><ConnectivityNode.TopologicalNode rdf:resource="#TN2"/></cim:ConnectivityNode>
+</rdf:RDF>"##,
+    )?;
+    let inputs = [eq.to_str().unwrap(), tp.to_str().unwrap()];
+    for (mode, node_breaker, groups_only, prune) in [
+        (BusResolutionMode::Topological, false, false, false),
+        (BusResolutionMode::Topological, true, false, false),
+        (BusResolutionMode::ConnectivityDetail, true, false, false),
+        (BusResolutionMode::ConnectivityDetail, false, true, false),
+        (BusResolutionMode::ConnectivityDetail, true, false, true),
+    ] {
+        let output = unique_temp_rpf_path("groups");
+        let summary = write_complete_rpf_with_options(
+            &inputs,
+            output.to_str().unwrap(),
+            &WriteOptions {
+                bus_resolution_mode: mode,
+                emit_node_breaker_detail: node_breaker,
+                emit_connectivity_groups: groups_only,
+                detached_island_policy: if prune {
+                    DetachedIslandPolicy::PruneDetached
+                } else {
+                    DetachedIslandPolicy::Permissive
+                },
+                ..Default::default()
+            },
+        )?;
+        let tables = read_rpf_tables(&output)?;
+        let metadata = rpf_file_metadata(&output)?;
+        let collapsed = mode == BusResolutionMode::Topological;
+        assert_eq!(
+            summary.final_bus_count,
+            if collapsed || prune { 2 } else { 3 }
+        );
+        assert_eq!(summary.tables_emitted, tables.len());
+        assert_eq!(tables[18].0, "dc_converters");
+        let has_groups = node_breaker || groups_only;
+        assert_eq!(
+            summary.connectivity_groups_rows,
+            if has_groups { 2 } else { 0 }
+        );
+        assert_eq!(
+            tables
+                .iter()
+                .any(|(name, _)| name == TABLE_CONNECTIVITY_GROUPS),
+            has_groups
+        );
+        assert_eq!(
+            metadata
+                .get("raptrix.features.connectivity_groups")
+                .map(String::as_str),
+            has_groups.then_some("true")
+        );
+        if has_groups {
+            let groups = table(&tables, TABLE_CONNECTIVITY_GROUPS);
+            assert_eq!(groups.num_rows(), 2);
+            let tp_ids = dict(groups, "topological_node_mrid");
+            assert_eq!(dictionary_value_at_int32(tp_ids, 0), "TN1");
+            assert_eq!(dictionary_value_at_int32(tp_ids, 1), "TN2");
+            let members = groups
+                .column_by_name("connectivity_node_mrids")
+                .unwrap()
+                .as_any()
+                .downcast_ref::<ListArray>()
+                .unwrap()
+                .value(0);
+            let members = members.as_any().downcast_ref::<StringArray>().unwrap();
+            let count = groups
+                .column_by_name("connectivity_count")
+                .unwrap()
+                .as_any()
+                .downcast_ref::<Int32Array>()
+                .unwrap();
+            assert_eq!(members.len(), if prune { 1 } else { 2 });
+            assert_eq!(count.value(0) as usize, members.len());
+            assert_eq!(members.value(0), "N1");
+            if !prune {
+                assert_eq!(members.value(1), "N3");
+            }
+        }
+        for name in [
+            TABLE_NODE_BREAKER_DETAIL,
+            TABLE_SWITCH_DETAIL,
+            TABLE_CONNECTIVITY_NODES,
+        ] {
+            assert_eq!(
+                tables.iter().any(|(key, _)| key == name),
+                node_breaker && !prune
+            );
+        }
+        if node_breaker && !prune {
+            let switches = table(&tables, TABLE_SWITCH_DETAIL);
+            assert_eq!(
+                dictionary_value_at_int32(dict(switches, "name"), 0),
+                "Breaker 1"
+            );
+            let nodes = table(&tables, TABLE_CONNECTIVITY_NODES);
+            assert_eq!(nodes.num_rows(), 3);
+            assert_eq!(
+                dictionary_value_at_int32(dict(nodes, "topological_node_mrid"), 2),
+                "TN1"
+            );
+            let bus_ids = nodes
+                .column_by_name("bus_id")
+                .unwrap()
+                .as_any()
+                .downcast_ref::<Int32Array>()
+                .unwrap();
+            assert_eq!(bus_ids.null_count(), 0);
+            assert_eq!(bus_ids.value(2), if collapsed { 1 } else { 3 });
+        }
+        fs::remove_file(output)?;
+    }
+    fs::remove_file(eq)?;
+    fs::remove_file(tp)?;
+    Ok(())
+}
+
+#[test]
+fn switched_shunt_banks_join_on_strings_not_dictionary_offsets() -> Result<()> {
+    let eq = write_eq_fixture_with_breaker()?;
+    let xml = fs::read_to_string(&eq)?.replace("</rdf:RDF>", r##"
+<cim:Terminal rdf:ID="S1"><Terminal.ConductingEquipment rdf:resource="#CAP"/><Terminal.ConnectivityNode rdf:resource="#N1"/></cim:Terminal>
+<cim:Terminal rdf:ID="S2"><Terminal.ConductingEquipment rdf:resource="#"/><Terminal.ConnectivityNode rdf:resource="#N1"/></cim:Terminal>
+<cim:Terminal rdf:ID="S3"><Terminal.ConductingEquipment rdf:resource="#BANK"/><Terminal.ConnectivityNode rdf:resource="#N1"/></cim:Terminal>
+</rdf:RDF>"##);
+    fs::write(&eq, xml)?;
+    let sv = unique_temp_rpf_path("shunts_SV").with_extension("xml");
+    fs::write(
+        &sv,
+        r##"<rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#" xmlns:cim="http://iec.ch/TC57/2013/CIM-schema-cim16#">
+<cim:SvShuntCompensator rdf:ID="state1"><SvShuntCompensator.ShuntCompensator rdf:resource="#CAP"/><SvShuntCompensator.bSteps>0.1</SvShuntCompensator.bSteps></cim:SvShuntCompensator>
+<cim:SvShuntCompensator rdf:ID="state2"><SvShuntCompensator.ShuntCompensator rdf:resource="#"/><SvShuntCompensator.bSteps>-0.1</SvShuntCompensator.bSteps><SvShuntCompensator.bSteps>-0.2</SvShuntCompensator.bSteps></cim:SvShuntCompensator>
+<cim:SvShuntCompensator rdf:ID="state3"><SvShuntCompensator.ShuntCompensator rdf:resource="#BANK"/><SvShuntCompensator.bSteps>-0.3</SvShuntCompensator.bSteps></cim:SvShuntCompensator>
+</rdf:RDF>"##,
+    )?;
+    let output = unique_temp_rpf_path("shunts");
+    write_complete_rpf_with_options(
+        &[eq.to_str().unwrap(), sv.to_str().unwrap()],
+        output.to_str().unwrap(),
+        &WriteOptions::default(),
+    )?;
+    let tables = read_rpf_tables(&output)?;
+    let parents = table(&tables, "switched_shunts");
+    let banks = table(&tables, "switched_shunt_banks");
+    let parent_ids = dict(parents, "shunt_id");
+    let bank_ids = dict(banks, "shunt_id");
+    for batch in [parents, banks] {
+        assert_eq!(batch.num_rows(), 3);
+        assert!(!batch.schema().field_with_name("shunt_id")?.is_nullable());
+        assert_eq!(dict(batch, "shunt_id").null_count(), 0);
+    }
+    let mrids = parents
+        .column_by_name("mrid")
+        .unwrap()
+        .as_any()
+        .downcast_ref::<StringArray>()
+        .unwrap();
+    assert_eq!(mrids.value(0), "CAP");
+    assert!(mrids.is_null(1));
+    assert_eq!(mrids.value(2), "BANK");
+    assert_ne!(parent_ids.key(1), bank_ids.key(0));
+    for (i, expected) in ["CAP", "1_shunt_2", "BANK"].iter().enumerate() {
+        assert_eq!(dictionary_value_at_int32(parent_ids, i), *expected);
+    }
+    for (i, expected) in ["1_shunt_2", "1_shunt_2", "BANK"].iter().enumerate() {
+        assert_eq!(dictionary_value_at_int32(bank_ids, i), *expected);
+    }
+    fs::remove_file(output)?;
+    fs::remove_file(eq)?;
+    fs::remove_file(sv)?;
     Ok(())
 }
 

@@ -4,10 +4,10 @@
 
 //! Low-level Arrow column helpers for read-only RPF health metrics.
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result};
 use arrow::array::Array;
 use arrow::array::{BooleanArray, DictionaryArray, Float64Array, Int32Array, StringArray};
-use arrow::datatypes::{DataType, Int32Type};
+use arrow::datatypes::Int32Type;
 use arrow::record_batch::RecordBatch;
 
 pub(crate) fn table_batch<'a>(
@@ -197,35 +197,20 @@ pub(crate) fn metadata_utf8_at(
     if batch.num_rows() <= row {
         return Ok(None);
     }
-    let idx = batch.schema().index_of(column)?;
-    let array = batch.column(idx);
-    match array.data_type() {
-        DataType::Utf8 => {
-            let s = array.as_any().downcast_ref::<StringArray>().unwrap();
-            if s.is_valid(row) {
-                Ok(Some(s.value(row).to_string()))
-            } else {
-                Ok(None)
-            }
-        }
-        DataType::Dictionary(_, _) => {
-            let dict = array
-                .as_any()
-                .downcast_ref::<DictionaryArray<Int32Type>>()
-                .with_context(|| format!("expected dictionary column '{column}'"))?;
-            if !dict.is_valid(row) {
-                return Ok(None);
-            }
-            let values = dict
-                .values()
-                .as_any()
-                .downcast_ref::<StringArray>()
-                .context("dictionary values must be Utf8")?;
-            let key = dict.keys().value(row);
-            Ok(Some(values.value(key as usize).to_string()))
-        }
-        other => bail!("unsupported metadata string type for '{column}': {other:?}"),
-    }
+    let dict = batch
+        .column(batch.schema().index_of(column)?)
+        .as_any()
+        .downcast_ref::<DictionaryArray<Int32Type>>()
+        .with_context(|| format!("expected dictionary column '{column}'"))?;
+    let values = dict
+        .values()
+        .as_any()
+        .downcast_ref::<StringArray>()
+        .context("dictionary values must be Utf8")?;
+    Ok(dict
+        .key(row)
+        .filter(|&key| values.is_valid(key))
+        .map(|key| values.value(key).to_owned()))
 }
 
 pub(crate) fn f64_stats_in_service(
@@ -377,18 +362,12 @@ pub(crate) fn count_gens_at_q_limit(batch: &RecordBatch, epsilon: f64) -> Result
 }
 
 pub(crate) fn count_pv_to_pq_solved(batch: &RecordBatch) -> Result<Option<usize>> {
-    // Snapshot dialects of generators_solved may omit this column; treat the
-    // metric as unavailable rather than failing the whole health inspection.
-    let Some(pv) = column_bool(batch, "pv_to_pq")? else {
+    let pv =
+        column_bool(batch, "pv_to_pq")?.context("generators_solved.pv_to_pq must be Boolean")?;
+    if pv.null_count() == pv.len() {
         return Ok(None);
-    };
-    let mut count = 0usize;
-    for row in 0..batch.num_rows() {
-        if pv.is_valid(row) && pv.value(row) {
-            count += 1;
-        }
     }
-    Ok(Some(count))
+    Ok(Some(pv.true_count()))
 }
 
 pub(crate) fn initial_voltage_mismatch_rms(

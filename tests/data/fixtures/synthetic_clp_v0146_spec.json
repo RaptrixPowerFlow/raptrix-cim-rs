@@ -13,7 +13,7 @@
       "multi_sag_count": 2,
       "multi_sag_window_s": 10.0,
       "envelope_preset": "ercot_nogrr_282_2026",
-      "model_verified_unix": 1793491200,
+      "model_verified_utc": 1793491200000123,
       "qualified_change_pending": false,
       "poi_name": "Synthetic POI A"
     },

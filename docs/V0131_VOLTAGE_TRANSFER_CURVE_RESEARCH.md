@@ -1,5 +1,7 @@
 # RPF v0.13.1 — Voltage Transfer Curve Research & Field Validation Matrix
 
+> Historical research. The dual-read exception below ended before the [v0.14.7 contract](schema-contract.md#computational_load_profiles). Use its [nested layouts](schema-contract.md#nested-layouts) for current wire types, including UTC microseconds for `effective_date`.
+
 **Status:** research freeze for additive CLP fields  
 **Contract stamp:** `v0.13.1` (compatibility-extension exception; dual-read `v0.13.0`)  
 **Audience:** schema implementers for typed facility protection fields

@@ -23,18 +23,13 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, bail};
 use clap::{ArgGroup, Parser, Subcommand, ValueEnum};
 
-use raptrix_cim_rs::arrow_schema::{
-    BRANDING, METADATA_KEY_FEATURE_CONTINGENCIES_STUB, METADATA_KEY_FEATURE_CONTINGENCY_SEQUENCES,
-    METADATA_KEY_FEATURE_DIAGRAM_LAYOUT, METADATA_KEY_FEATURE_DYNAMICS_STUB,
-    METADATA_KEY_FEATURE_NODE_BREAKER, METADATA_KEY_FEATURE_PROTECTION_CONTINGENCIES,
-    METADATA_KEY_FEATURE_TOPOLOGY_CHANGES, format_health_report, inspect_rpf_file,
-};
+use raptrix_cim_rs::arrow_schema::{BRANDING, format_health_report, inspect_rpf_file};
 use raptrix_cim_rs::rpf_writer::{
     BusResolutionMode, DetachedIslandPolicy, WriteOptions, rpf_file_metadata, summarize_rpf,
     write_complete_rpf_with_options,
 };
 
-const ENHANCE_LONG_ABOUT: &str = "Read an existing v0.14.5 or v0.14.6 .rpf, apply a JSON enhancement spec, and \
+const ENHANCE_LONG_ABOUT: &str = "Read an existing v0.14.7 .rpf, apply a JSON enhancement spec, and \
 write a new .rpf. Pure authoring: no schema is invented, and every table other than the ones the \
 spec touches is preserved unchanged.\n\n\
 Spec JSON shape:\n\
@@ -79,7 +74,6 @@ impl From<DetachedIslandPolicyArg> for DetachedIslandPolicy {
 }
 
 const COPYRIGHT: &str = "Copyright (c) 2026 Raptrix Power";
-const CANONICAL_TABLE_COUNT: usize = 15;
 
 /// Command-line interface for Raptrix CIM-Arrow conversion.
 #[derive(Debug, Parser)]
@@ -99,9 +93,6 @@ struct Cli {
 enum Commands {
     /// Convert CGMES profiles into a canonical `.rpf` Arrow IPC artifact.
     Convert(ConvertArgs),
-    /// One-line helper: re-ingest source profiles into strict schema v0.9.3 output.
-    #[command(name = "migrate-0.9.2-to-0.9.3")]
-    Migrate092To093(ConvertArgs),
     /// View summary stats from an existing `.rpf` Arrow IPC artifact.
     View(ViewArgs),
     /// Patch an existing `.rpf` with a JSON computational-load / dynamics / load-override spec.
@@ -174,7 +165,7 @@ struct ConvertArgs {
     #[arg(long)]
     connectivity_detail: bool,
 
-    /// Emit optional node-breaker detail tables for viewer/operations workflows.
+    /// Emit node-breaker detail and any available TP connectivity groups.
     #[arg(long)]
     node_breaker: bool,
 
@@ -198,7 +189,7 @@ struct ConvertArgs {
     #[arg(long)]
     study_name: Option<String>,
 
-    /// Optional UTC timestamp override written into metadata (RFC3339 recommended).
+    /// Optional RFC3339 timestamp override, written to metadata as UTC.
     #[arg(long)]
     timestamp_utc: Option<String>,
 }
@@ -206,7 +197,7 @@ struct ConvertArgs {
 /// Arguments for the `enhance` subcommand.
 #[derive(Debug, clap::Args)]
 struct EnhanceArgs {
-    /// Input v0.14.5 or v0.14.6 `.rpf` file to enhance.
+    /// Input v0.14.7 `.rpf` file to enhance.
     #[arg(long)]
     input: PathBuf,
 
@@ -256,7 +247,6 @@ fn run() -> Result<()> {
     let cli = Cli::parse();
     match cli.command {
         Commands::Convert(args) => run_convert(args),
-        Commands::Migrate092To093(args) => run_convert(args),
         Commands::View(args) => run_view(args),
         Commands::Enhance(args) => run_enhance_cmd(args),
     }
@@ -396,56 +386,13 @@ fn run_view(args: ViewArgs) -> Result<()> {
         );
     }
 
-    let mut enabled_features = Vec::new();
-    if metadata
-        .get(METADATA_KEY_FEATURE_NODE_BREAKER)
-        .map(|value| value == "true")
-        .unwrap_or(false)
-    {
-        enabled_features.push("node-breaker");
-    }
-    if metadata
-        .get(METADATA_KEY_FEATURE_CONTINGENCIES_STUB)
-        .map(|value| value == "true")
-        .unwrap_or(false)
-    {
-        enabled_features.push("contingencies-stub");
-    }
-    if metadata
-        .get(METADATA_KEY_FEATURE_DYNAMICS_STUB)
-        .map(|value| value == "true")
-        .unwrap_or(false)
-    {
-        enabled_features.push("dynamics-stub");
-    }
-    if metadata
-        .get(METADATA_KEY_FEATURE_DIAGRAM_LAYOUT)
-        .map(|value| value == "true")
-        .unwrap_or(false)
-    {
-        enabled_features.push("diagram-layout");
-    }
-    if metadata
-        .get(METADATA_KEY_FEATURE_PROTECTION_CONTINGENCIES)
-        .map(|value| value == "true")
-        .unwrap_or(false)
-    {
-        enabled_features.push("protection-contingencies");
-    }
-    if metadata
-        .get(METADATA_KEY_FEATURE_TOPOLOGY_CHANGES)
-        .map(|value| value == "true")
-        .unwrap_or(false)
-    {
-        enabled_features.push("topology-changes");
-    }
-    if metadata
-        .get(METADATA_KEY_FEATURE_CONTINGENCY_SEQUENCES)
-        .map(|value| value == "true")
-        .unwrap_or(false)
-    {
-        enabled_features.push("contingency-sequences");
-    }
+    let mut enabled_features: Vec<_> = metadata
+        .iter()
+        .filter(|(_, value)| value.as_str() == "true")
+        .filter_map(|(key, _)| key.strip_prefix("raptrix.features."))
+        .map(|name| name.replace('_', "-"))
+        .collect();
+    enabled_features.sort_unstable();
 
     println!(
         "Feature flags: {}",
@@ -581,21 +528,7 @@ fn run_convert(args: ConvertArgs) -> Result<()> {
     );
     println!("Output: {}", output_path.display());
     println!("File size: {} bytes", file_size);
-    let emitted_tables = if write_options.emit_connectivity_groups {
-        CANONICAL_TABLE_COUNT + 1
-    } else {
-        CANONICAL_TABLE_COUNT
-    } + if write_options.emit_node_breaker_detail {
-        3
-    } else {
-        0
-    } + if write_options.emit_diagram_layout && summary.diagram_object_rows > 0
-    {
-        2
-    } else {
-        0
-    };
-    println!("Tables emitted: {emitted_tables}");
+    println!("Tables emitted: {}", summary.tables_emitted);
     if summary.tp_merged {
         println!(
             "TP merge bus reduction: {} -> {} ({:.1}% reduction)",
@@ -608,13 +541,13 @@ fn run_convert(args: ConvertArgs) -> Result<()> {
                 / summary.connectivity_bus_count as f64
         );
     }
-    if write_options.emit_connectivity_groups {
+    if summary.connectivity_groups_rows > 0 {
         println!(
             "Connectivity groups emitted: {}",
             summary.connectivity_groups_rows
         );
     }
-    if write_options.emit_node_breaker_detail {
+    if write_options.emit_node_breaker_detail && summary.node_breaker_rows > 0 {
         println!("Node-breaker detail rows: {}", summary.node_breaker_rows);
         println!("Switch detail rows: {}", summary.switch_detail_rows);
         println!(

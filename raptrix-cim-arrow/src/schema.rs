@@ -7,137 +7,11 @@ Copyright (c) 2026 Raptrix Power
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-//! Arrow schema definitions for the Raptrix Power Interchange v0.14.6 profile.
+//! Arrow schemas for Raptrix Power Interchange v0.14.7 (CGMES 3.0+).
 //!
-//! ## v0.14.6 — computational-load screening parameters (additive MINOR)
-//! Writers emit `v0.14.6`. Readers accept `v0.14.6` / `0.14.6` and retain
-//! `v0.14.5` / `0.14.5`. The 18 canonical tables are unchanged.
-//! `computational_load_profiles` gains eight trailing nullable columns:
-//! `it_pe_fraction`, `cooling_fraction`, `cooling_trip_v_pu`, `multi_sag_count`,
-//! `multi_sag_window_s`, `envelope_preset`, `model_verified_unix`, and
-//! `qualified_change_pending`. A v0.14.5 file pads those columns null.
-//! `envelope_preset` is an open string tag. [`KNOWN_ENVELOPE_PRESETS`] documents
-//! the reference tags; it is not a closed wire vocabulary. `v0.15.0` stays reserved.
-//!
-//! ## v0.14.5 — dynamics parameter vocabulary (clean cut)
-//! Historical writer stamp. Current readers still accept it. Tables and columns
-//! match v0.14.4. `dynamics_models.params` keys are locked: positional `p1`..`pN`,
-//! dictionary names that do not collide with those keys, and `WTTQA1` breakpoints
-//! `pwr1`..`pwr4`. v0.14.4 files are rejected.
-//!
-//! ## v0.14.4 — converter ends, branch-end shunts, CLP ride-through
-//! Historical. Current readers reject this stamp. `dc_lines_2w` stays 15 columns.
-//! Optional-per-end data lives in `dc_converters` (always emitted, zero rows
-//! allowed). `branches` gains trailing nullable `g_from` / `b_from` / `g_to` /
-//! `b_to`. `computational_load_profiles` gains `frequency_transfer_curve`,
-//! `ride_through_requirement`, and two children on `reconnection_params`.
-//! `v0.15.0` is reserved for the first supported product freeze.
-//!
-//! ## v0.14.3 — switched-shunt control (additive compatibility extension)
-//! Trailing nullable `shunt_control_mode` (Utf8 dict: `locked` /
-//! `discrete_voltage` / `continuous_voltage`) and `regulated_bus_id` (Int32,
-//! null = local) on `switched_shunts`. Dual-read older files pad null.
-//! CIM / PSLF writers leave both null. Do not conflate with file-level
-//! `default_shunt_control_mode`. `shunt_control_mode` is not
-//! `branches.control_mode` or `tap_control_mode`.
-//!
-//! ## v0.14.2 — transformer tap / PST control (additive compatibility extension)
-//! Trailing nullable `tap_min` / `tap_max` / `tap_limit_unit` / `n_positions` /
-//! `tap_step` / `tap_control_mode` / `regulated_bus_id` / `operation_time_min` on
-//! `transformers_2w` and `transformers_3w`. 3W carries a single COD1-style
-//! control block on the H winding; M/L tap control is out of scope.
-//! `tap_control_mode` is RAW COD (Int32) and is not `branches.control_mode`.
-//! Dual-read older files pad null. Do not infer a step from a static tap ratio.
-//! COD 0 / missing / incomplete grid → writers emit all eight columns null.
-//!
-//! ## v0.14.1 — facility membership (additive compatibility extension)
-//! Trailing nullable `is_secured` / `is_bes` / `is_bps` / `is_bptf` on `branches`,
-//! `transformers_2w`, `transformers_3w`, and `multi_section_lines`. Tri-state:
-//! null = unknown, true = on the list, false = explicitly not. Readers dual-read
-//! v0.14.0 / v0.13.x (new columns pad null). Converters leave them null.
-//! Identity is `mrid` / `branch_id` / `line_id` / terminals+ckt — never a vector index.
-//! Multi-section inheritance: non-null section wins; else parent line; else unknown.
-//!
-//! ## v0.14.0 — funnel portability (additive MINOR)
-//! Trailing nullable `contingencies.tpl_category` / `contingencies.reserved`, plus optional
-//! `contingency_sequences` (ordered N-1-1 pairs). Readers dual-read v0.13.1 / v0.13.0
-//! (new columns pad null; sequences table may be absent). See
-//! `docs/adr/0002-rpf-v014-funnel-portability.md`.
-//!
-//! ## v0.13.0 — clean-cut breaking contract
-//! Removes legacy PSS/E required `psse_version`, renames `original_sentinel_case_id` →
-//! `baseline_source_case_id`, makes `controlled_bus_id` nullable (null = local regulation),
-//! converts `buses.type` to dictionary tokens (`PQ`/`PV`/`Slack`), uses native Arrow UTC
-//! timestamps, adds optional source provenance fields, large-load profile columns, and
-//! `dynamics_models.classical_params`. **Readers accept only v0.13.0** (no pre-0.13 dual-read).
-//!
-//! ## v0.12.5 — optional bus GIS coordinates (additive)
-//! Adds nullable trailing `buses.latitude` / `buses.longitude` (Float64, WGS84 degrees)
-//! for operator-oriented relative layout. Superseded by the v0.13.0 clean cut.
-//!
-//! ## v0.12.3 — baseline provenance (additive metadata + topology_changes)
-//! Adds nullable baseline provenance fields to `metadata` (provenance, model upgrade tracking,
-//! convergence stats) and nullable `change_source` / `applied_phase` dictionary columns to
-//! optional `topology_changes`. v0.12.2 files remain readable without re-export.
-//!
-//! **CGMES 3.0+ Only**: This module targets CGMES v3.0 and later (v17+ CIM) merged profiles.
-//! Support for legacy CGMES 2.4.x was dropped in this release for simplicity and performance.
-//!
-//! This module exposes one exact Arrow schema per required table in the locked
-//! `.rpf` contract, plus deterministic schema registry helpers used by both
-//! writers and readers.
-//!
-//! ## v0.12.1 — unified optional tables (canonical RAS + contingency topology audit)
-//! Merges optional `remedial_action_schemes` (canonical RAS/SPS for new writes) with
-//! optional `contingency_island_analysis` (contingency topology filter audit rows).
-//! Optional file metadata keys: `raptrix.features.remedial_action_schemes`,
-//! `raptrix.features.contingency_island_analysis`, and `rpf.ras.schema_mode`
-//! (default `canonical_v12` when RAS rows are emitted). `SUPPORTED_RPF_VERSIONS`
-//! accepts **only** v0.12.1 — prior contract files must be re-emitted.
-//!
-//! ## v0.11.0 — 18 canonical tables (additive: protection-informed contingencies)
-//! Adds two optional root tables — `protection_contingencies` (logical protection-group
-//! baseline plus optional breaker-level refinement) and `topology_changes` (declared, and
-//! later solved, post-event topology deltas) — plus optional file metadata keys
-//! `raptrix.features.protection_contingencies`, `raptrix.features.topology_changes`, and
-//! `rpf.protection.fidelity`. The `contingencies.elements.element_type` vocabulary gains a
-//! doc-level `protection_event` token. No required table or column shape changes.
-//! `SUPPORTED_RPF_VERSIONS` accepts v0.11.0 and retains v0.10.0 for backward-compatible reads
-//! (pure-additive optional tables — v0.10.0 files are valid v0.11.0 inputs). See
-//! `docs/adr/0001-protection-informed-contingencies.md`.
-//!
-//! ## v0.10.0 — 18 canonical tables (additive: computational-load interchange)
-//! Adds nullable `metadata.computational_load_mode`, optional root table `computational_load_profiles`,
-//! and nullable `dynamics_models.perc1_params` struct for PERC1 baseline parameters.
-//! `SUPPORTED_RPF_VERSIONS` accepts **only** v0.10.0 — prior contract files must be re-emitted.
-//!
-//! ## v0.9.6 — 18 canonical tables (additive: warm-start seed semantics)
-//! Adds `solved_state_presence = "seed_only"` to mark warm-start RPF files that emit a
-//! populated `buses_solved` table sourced from the original case's initial conditions
-//! (e.g., PSS/E RAW VM/VA values) without claiming a true post-solve snapshot. Enables
-//! warm-start parity with raw-case ingestion for solver consumers. No table or column
-//! shape changes — only metadata vocabulary and emission policy.
-//!
-//! ## v0.9.5 — 18 canonical tables (additive: generators + metadata)
-//! Adds `generators.controlled_bus_id` (remote voltage regulation / IREG denormalization) and
-//! optional nullable `metadata.default_shunt_control_mode` for declarative planning ↔ real-time
-//! shunt handoff. Prior v0.9.4 tables remain valid; readers synthesize missing `controlled_bus_id`
-//! as `0` (local regulation).
-//!
-//! ## v0.9.4 — 18 canonical tables (breaking: buses gains 2 new required columns)
-//! Adds explicit Q decomposition to the `buses` table: `qd_load_pu` (pure reactive load,
-//! always ≥ 0) and `qg_sched_pu` (pure scheduled generator reactive, any sign). The existing
-//! `q_sched` column retains its meaning as the net scheduled injection (`qg_sched_pu − qd_load_pu`)
-//! for all bus types. This eliminates the overloaded-column issue where PV/slack buses could have
-//! a different physical meaning written by different converters.
-//!
-//! ## v0.9.3 — 18 canonical tables
-//! The `ibr_devices` table was removed. IBRs are now modeled exclusively in the unified
-//! `generators` table using `is_ibr = true` + `ibr_subtype`. The `contingencies` table gains
-//! 6 nullable operational-outcome columns for real-time solvers. The `metadata` table gains 5 nullable
-//! solver-readiness fields. A new optional `scenario_context` table is introduced.
-//! The `loads` table gains 4 nullable ZIP-fidelity columns:
-//! `p_i_pu`, `q_i_pu`, `p_y_pu`, `q_y_pu`.
+//! [`all_table_schemas`] specifies the 19 required root tables in writer order.
+//! [`table_schema`] resolves a single layout for each required or optional table.
+//! Earlier files must be re-emitted from their authoritative inputs.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -148,17 +22,13 @@ use crate::shunt_control::shunt_control_fields;
 use crate::tap_control::tap_control_fields;
 
 /// Human-readable branding string embedded as file-level metadata.
-pub const BRANDING: &str = "Raptrix CIM-Arrow / Raptrix Power Interchange v0.14.6 - High-performance open CIM profile (CGMES 3.0+) by Raptrix Power. Copyright (c) 2026 Raptrix Power.";
+pub const BRANDING: &str = "Raptrix CIM-Arrow / Raptrix Power Interchange v0.14.7 - High-performance open CIM profile (CGMES 3.0+) by Raptrix Power. Copyright (c) 2026 Raptrix Power.";
 
 /// Canonical RPF format version tag embedded as file-level metadata.
-pub const RPF_VERSION: &str = "v0.14.6";
+pub const RPF_VERSION: &str = "v0.14.7";
 
-/// Supported RPF versions accepted by generic Arrow IPC readers.
-///
-/// Writers emit `v0.14.6`. Readers also accept `v0.14.5` / `0.14.5` and pad the
-/// v0.14.6 computational-load columns null. Every older stamp is rejected,
-/// including v0.14.4 files written before the dynamics vocabulary lock.
-pub const SUPPORTED_RPF_VERSIONS: &[&str] = &["v0.14.6", "0.14.6", "v0.14.5", "0.14.5"];
+/// Accepted spellings on read. Writers always emit [`RPF_VERSION`].
+pub const SUPPORTED_RPF_VERSIONS: &[&str] = &["v0.14.7", "0.14.7"];
 
 /// Documented `envelope_preset` reference tags.
 ///
@@ -205,7 +75,7 @@ pub const ELEMENT_TYPE_GEN_TRIP: &str = "gen_trip";
 /// Reader alias for [`ELEMENT_TYPE_GEN_TRIP`].
 pub const ELEMENT_TYPE_GENERATOR_TRIP_ALIAS: &str = "generator_trip";
 
-/// Native UTC timestamp type used for case provenance timestamps (v0.13.0+).
+/// Native UTC timestamp type for all instants, including nested fields.
 pub fn utc_timestamp_type() -> DataType {
     DataType::Timestamp(TimeUnit::Microsecond, Some(Arc::<str>::from("UTC")))
 }
@@ -348,9 +218,20 @@ pub const METADATA_KEY_FEATURE_CONTINGENCY_ISLAND_ANALYSIS: &str =
 /// File-level feature flag: optional `contingency_sequences` root table is present (v0.14.0+).
 pub const METADATA_KEY_FEATURE_CONTINGENCY_SEQUENCES: &str =
     "raptrix.features.contingency_sequences";
-/// File-level feature flag: `dc_converters` root table is present (v0.14.4+).
-/// Writers stamp `true` on every current file, including a zero-row table.
-pub const METADATA_KEY_FEATURE_DC_CONVERTERS: &str = "raptrix.features.dc_converters";
+/// File-level feature flag for nonempty `facility_memberships`.
+pub const METADATA_KEY_FEATURE_FACILITY_MEMBERSHIPS: &str = "raptrix.features.facility_memberships";
+/// File-level feature flag for nonempty `contingency_outcomes`.
+pub const METADATA_KEY_FEATURE_CONTINGENCY_OUTCOMES: &str = "raptrix.features.contingency_outcomes";
+/// File-level feature flag for nonempty `sal_provenance`.
+pub const METADATA_KEY_FEATURE_SAL_PROVENANCE: &str = "raptrix.features.sal_provenance";
+/// File-level feature flag for nonempty `model_upgrade_audit`.
+pub const METADATA_KEY_FEATURE_MODEL_UPGRADE_AUDIT: &str = "raptrix.features.model_upgrade_audit";
+/// File-level feature flag for nonempty `scenario_context`.
+pub const METADATA_KEY_FEATURE_SCENARIO_CONTEXT: &str = "raptrix.features.scenario_context";
+/// File-level feature flag for nonempty `q_limits_solved`.
+pub const METADATA_KEY_FEATURE_Q_LIMITS_SOLVED: &str = "raptrix.features.q_limits_solved";
+/// File-level feature flag for nonempty `connectivity_groups`.
+pub const METADATA_KEY_FEATURE_CONNECTIVITY_GROUPS: &str = "raptrix.features.connectivity_groups";
 /// Optional metadata key declaring canonical RAS schema mode (v0.12.1+).
 /// Current value: `canonical_v12`.
 pub const METADATA_KEY_RAS_SCHEMA_MODE: &str = "rpf.ras.schema_mode";
@@ -363,9 +244,9 @@ pub const TABLE_BUSES: &str = "buses";
 pub const TABLE_BRANCHES: &str = "branches";
 /// Canonical multi-section logical line table name (v0.8.8+).
 pub const TABLE_MULTI_SECTION_LINES: &str = "multi_section_lines";
-/// Canonical two-terminal DC line table name (v0.8.8+). Width stays 15 in v0.14.4.
+/// Canonical two-terminal DC line table name.
 pub const TABLE_DC_LINES_2W: &str = "dc_lines_2w";
-/// Per-end DC converter rows (v0.14.4+). Always emitted; zero rows when a case has no terminals.
+/// Required per-end DC converter table; zero rows when a case has no terminals.
 pub const TABLE_DC_CONVERTERS: &str = "dc_converters";
 /// Canonical generators table name.
 pub const TABLE_GENERATORS: &str = "generators";
@@ -397,6 +278,14 @@ pub const TABLE_CONTINGENCY_SEQUENCES: &str = "contingency_sequences";
 pub const TABLE_INTERFACES: &str = "interfaces";
 /// Canonical dynamics models table name.
 pub const TABLE_DYNAMICS_MODELS: &str = "dynamics_models";
+/// Optional sparse equipment membership rows.
+pub const TABLE_FACILITY_MEMBERSHIPS: &str = "facility_memberships";
+/// Optional solver outcomes keyed by contingency.
+pub const TABLE_CONTINGENCY_OUTCOMES: &str = "contingency_outcomes";
+/// Optional SAL baseline lineage and upgrade summary.
+pub const TABLE_SAL_PROVENANCE: &str = "sal_provenance";
+/// Optional baseline upgrade audit, distinct from post-event topology changes.
+pub const TABLE_MODEL_UPGRADE_AUDIT: &str = "model_upgrade_audit";
 /// Optional computational-load profile rows (v0.10.0+), appended when enabled in `RootWriteOptions`.
 pub const TABLE_COMPUTATIONAL_LOAD_PROFILES: &str = "computational_load_profiles";
 /// Optional FACTS devices table name.
@@ -421,8 +310,6 @@ pub const TABLE_CONNECTIVITY_NODES: &str = "connectivity_nodes";
 pub const TABLE_DIAGRAM_OBJECTS: &str = "diagram_objects";
 /// Optional diagram layout table emitted only when CIM DiagramObjectPoint rows resolve.
 pub const TABLE_DIAGRAM_POINTS: &str = "diagram_points";
-/// Backward-compatible alias for older callers.
-pub const TABLE_DYNAMICS: &str = "dynamics";
 /// Optional solved-state table.
 ///
 /// Emitted when:
@@ -452,7 +339,8 @@ pub const TABLE_FEASIBILITY_CERTIFICATE_BUSES: &str = "feasibility_certificate_b
 pub enum TableOwnership {
     /// Always taken from the source `.rpf` when present; patch ignored.
     Converter,
-    /// Taken from the patch when present; otherwise retained from source.
+    /// Taken from the patch when present; otherwise retained from source,
+    /// except that a new solve invalidates prior contingency outcomes.
     Solver,
     /// Explicit merge (today: `metadata` only).
     Shared,
@@ -469,6 +357,7 @@ pub fn table_ownership(table_name: &str) -> TableOwnership {
         | TABLE_SWITCHED_SHUNTS_SOLVED
         | TABLE_FACTS_SOLVED
         | TABLE_Q_LIMITS_SOLVED
+        | TABLE_CONTINGENCY_OUTCOMES
         | TABLE_FEASIBILITY_CERTIFICATE_BUSES => TableOwnership::Solver,
         TABLE_METADATA => TableOwnership::Shared,
         _ => TableOwnership::Converter,
@@ -483,6 +372,8 @@ pub fn is_solver_root_metadata_key(key: &str) -> bool {
         || key == METADATA_KEY_SOLVED_SHUNT_STATE_PRESENCE
         || key == METADATA_KEY_FACTS_SOLVED_STATE_PRESENCE
         || key == METADATA_KEY_FEATURE_FACTS_SOLVED
+        || key == METADATA_KEY_FEATURE_CONTINGENCY_OUTCOMES
+        || key == METADATA_KEY_FEATURE_Q_LIMITS_SOLVED
         || key == METADATA_KEY_FEATURE_FEASIBILITY_CERTIFICATE
 }
 
@@ -506,30 +397,18 @@ pub fn normalize_facts_device_type(value: &str) -> Option<&'static str> {
 
 /// Validates the value of `rpf.transformer_representation_mode` read from file metadata.
 ///
-/// Returns `Ok(())` for `"expanded"` or `"native_3w"`.  Returns an error for any other
-/// value so readers can apply strict or compatibility semantics as appropriate.
-///
-/// # Usage
-/// - **Strict reader**: propagate the error and reject the file.
-/// - **Compatibility reader**: log a warning and assume `"native_3w"` as fallback.
+/// Returns `Ok(())` for `"expanded"` or `"native_3w"` and rejects other values.
 pub fn validate_transformer_representation_mode_value(value: &str) -> Result<(), String> {
     match value {
         "expanded" | "native_3w" => Ok(()),
         other => Err(format!(
-            "unknown rpf.transformer_representation_mode value '{}'; expected 'expanded' or \
-             'native_3w'.  Files produced by converters older than v0.8.7 may lack this key \
-             entirely — treat absence as 'native_3w' in compatibility mode.",
-            other
+            "unknown rpf.transformer_representation_mode value '{other}'; expected 'expanded' or 'native_3w'"
         )),
     }
 }
 
 fn dict_utf8() -> DataType {
     DataType::Dictionary(Box::new(DataType::Int32), Box::new(DataType::Utf8))
-}
-
-fn dict_utf8_u32() -> DataType {
-    DataType::Dictionary(Box::new(DataType::UInt32), Box::new(DataType::Utf8))
 }
 
 fn map_string_string() -> DataType {
@@ -668,8 +547,7 @@ pub fn solved_results_contingency_id_field() -> Field {
     Field::new(COLUMN_CONTINGENCY_ID, dict_utf8(), true)
 }
 
-/// `List<Utf8>` of breaker / switch identifiers for optional breaker-level refinement
-/// (`protection_contingencies.breaker_ids`, v0.11.0+).
+/// Plain, non-null UTF-8 elements for identifiers and tags.
 fn utf8_list_type() -> DataType {
     DataType::List(Arc::new(Field::new("item", DataType::Utf8, false)))
 }
@@ -841,11 +719,8 @@ pub fn schema_metadata() -> HashMap<String, String> {
 ///
 /// v0.10.0 adds nullable `computational_load_mode` (Boolean) for computational-load interchange mode.
 ///
-/// v0.13.0 clean-cut metadata:
-/// - drops required `psse_version`
-/// - optional source provenance (`source_format`, `source_format_version`, `source_identity_scheme`)
-/// - native UTC timestamps
-/// - `baseline_source_case_id` (renamed from `original_sentinel_case_id`)
+/// SAL lineage and advisory fields belong to [`sal_provenance_schema`] and
+/// [`scenario_context_schema`] respectively, not to solver convergence metadata.
 pub fn metadata_schema() -> Schema {
     Schema::new_with_metadata(
         vec![
@@ -884,17 +759,9 @@ pub fn metadata_schema() -> Schema {
             Field::new("has_smart_valve", DataType::Boolean, false),
             Field::new("has_multi_terminal_dc", DataType::Boolean, false),
             Field::new("study_purpose", DataType::Utf8, true),
-            Field::new(
-                "scenario_tags",
-                DataType::List(Arc::new(Field::new("item", DataType::Utf8, false))),
-                true,
-            ),
-            // v0.9.0: solver-readiness fields
-            Field::new("hour_ahead_uncertainty_band", DataType::Float64, true),
-            Field::new("commitment_source", DataType::Utf8, true),
+            Field::new("scenario_tags", utf8_list_type(), true),
             Field::new("solver_q_limit_infeasible_count", DataType::Int32, true),
             Field::new("pv_to_pq_switch_count", DataType::Int32, true),
-            Field::new("real_time_discovery", DataType::Boolean, true),
             // v0.9.5: optional declarative shunt mode for planning ↔ real-time interchange
             Field::new("default_shunt_control_mode", dict_utf8(), true),
             // v0.10.0: computational-load interchange (see `computational_load_profiles` optional table)
@@ -903,7 +770,15 @@ pub fn metadata_schema() -> Schema {
                 DataType::Boolean,
                 true,
             ),
-            // v0.13.0: baseline provenance (renamed from original_sentinel_case_id)
+        ],
+        schema_metadata(),
+    )
+}
+
+/// Optional SAL baseline lineage and upgrade statistics for the case.
+pub fn sal_provenance_schema() -> Schema {
+    Schema::new_with_metadata(
+        vec![
             Field::new("baseline_source_case_id", DataType::Utf8, true),
             Field::new("original_model_version", DataType::Utf8, true),
             Field::new("target_baseline_version", DataType::Utf8, true),
@@ -937,6 +812,7 @@ pub fn buses_schema() -> Schema {
             Field::new("v_ang_set", DataType::Float64, false),
             Field::new("q_min", DataType::Float64, false),
             Field::new("q_max", DataType::Float64, false),
+            // Bus-only shunts. Never fold branch-end admittances or line charging into these.
             Field::new("g_shunt", DataType::Float64, false),
             Field::new("b_shunt", DataType::Float64, false),
             Field::new("area", DataType::Int32, false),
@@ -964,7 +840,10 @@ pub fn buses_schema() -> Schema {
     )
 }
 
-/// `branches` table schema.
+/// `branches` table schema. FACTS inputs belong exclusively to [`facts_devices_schema`].
+/// `b_shunt` is total line charging, separate from both terminal admittances.
+/// The four end fields are per-unit on `metadata.base_mva`, including on inactive
+/// branches. Null means unavailable; explicit zero is a known value.
 pub fn branches_schema() -> Schema {
     Schema::new_with_metadata(
         vec![
@@ -982,31 +861,14 @@ pub fn branches_schema() -> Schema {
             Field::new("rate_c", DataType::Float64, false),
             Field::new("status", DataType::Boolean, false),
             Field::new("owner_id", DataType::Int32, true),
-            Field::new("name", dict_utf8_u32(), true),
+            Field::new("name", dict_utf8(), true),
             Field::new("from_nominal_kv", DataType::Float64, false),
             Field::new("to_nominal_kv", DataType::Float64, false),
-            // v0.8.6: additive generic FACTS control metadata.
-            Field::new("device_type", dict_utf8(), true),
-            Field::new("control_mode", dict_utf8(), true),
-            Field::new("control_target_flow_mw", DataType::Float64, true),
-            Field::new("x_min_pu", DataType::Float64, true),
-            Field::new("x_max_pu", DataType::Float64, true),
-            Field::new("injected_voltage_mag_pu", DataType::Float64, true),
-            Field::new("injected_voltage_angle_deg", DataType::Float64, true),
-            Field::new("facts_params", map_string_f64(), true),
             // v0.8.8: multi-section logical-line linkage columns.
             Field::new("parent_line_id", DataType::Int32, true),
             Field::new("section_index", DataType::Int32, true),
             // v0.12.2: stable CIM mRID (ACLineSegment.base.m_rid etc.)
             Field::new("mrid", DataType::Utf8, true),
-            // v0.14.1: trailing nullable facility membership (null = unknown).
-            Field::new("is_secured", DataType::Boolean, true),
-            Field::new("is_bes", DataType::Boolean, true),
-            Field::new("is_bps", DataType::Boolean, true),
-            Field::new("is_bptf", DataType::Boolean, true),
-            // v0.14.4: per-end line shunts in pu on metadata.base_mva.
-            // Null = source has no per-end fields. buses.g_shunt / b_shunt stay the derived aggregate.
-            // b_shunt above remains total line charging.
             Field::new("g_from", DataType::Float64, true),
             Field::new("b_from", DataType::Float64, true),
             Field::new("g_to", DataType::Float64, true),
@@ -1036,11 +898,25 @@ pub fn multi_section_lines_schema() -> Schema {
             Field::new("rate_b_mva", DataType::Float64, true),
             Field::new("status", DataType::Boolean, false),
             Field::new("name", DataType::Utf8, true),
-            // v0.14.1: logical-circuit membership; sections inherit when their row is null.
+        ],
+        schema_metadata(),
+    )
+}
+
+/// One sparse row per `(equipment_kind, equipment_id)`. A section's explicit
+/// value (including false) overrides its parent independently for each flag.
+/// Null tags are distinct from a known empty list.
+pub fn facility_memberships_schema() -> Schema {
+    Schema::new_with_metadata(
+        vec![
+            Field::new("equipment_kind", dict_utf8(), false),
+            Field::new("equipment_id", DataType::Utf8, false),
+            Field::new("mrid", DataType::Utf8, true),
             Field::new("is_secured", DataType::Boolean, true),
             Field::new("is_bes", DataType::Boolean, true),
             Field::new("is_bps", DataType::Boolean, true),
             Field::new("is_bptf", DataType::Boolean, true),
+            Field::new("tags", utf8_list_type(), true),
         ],
         schema_metadata(),
     )
@@ -1105,11 +981,6 @@ pub fn dc_converters_schema() -> Schema {
     )
 }
 
-/// Returns the `dc_converters` table schema in root-write order.
-pub fn dc_converter_table_schemas() -> Vec<(&'static str, Schema)> {
-    vec![(TABLE_DC_CONVERTERS, dc_converters_schema())]
-}
-
 /// `generators` table schema.
 pub fn generators_schema() -> Schema {
     Schema::new_with_metadata(
@@ -1164,7 +1035,7 @@ pub fn loads_schema() -> Schema {
             Field::new("q_i_pu", DataType::Float64, true),
             Field::new("p_y_pu", DataType::Float64, true),
             Field::new("q_y_pu", DataType::Float64, true),
-            Field::new("name", dict_utf8_u32(), true),
+            Field::new("name", dict_utf8(), true),
             // v0.13.0: optional stable identity
             Field::new("mrid", DataType::Utf8, true),
         ],
@@ -1202,15 +1073,12 @@ pub fn switched_shunts_schema() -> Schema {
                 false,
             ),
             Field::new("current_step", DataType::Int32, false),
-            // v0.8.3: authoritative initial susceptance (BINIT/base_mva for PSS/E;
-            // sum of energised steps for CIM).  Nullable so v0.8.2 files remain
-            // readable; writers MUST populate this field going forward.
+            // Authoritative initial susceptance (BINIT/base_mva for PSS/E;
+            // sum of energised steps for CIM).
             Field::new("b_init_pu", DataType::Float64, true),
-            // v0.8.5: stable per-bank identity to disambiguate multiple banks at
-            // the same bus.  CIM path: ShuntCompensator mRID.  PSS/E path:
-            // synthesized as "{bus_id}_shunt_{n}" (1-indexed).  Nullable for
-            // backward compatibility; writers must populate when available.
-            Field::new("shunt_id", dict_utf8(), true),
+            // Unique nonblank mRID or "{bus_id}_shunt_{n}" assigned once at
+            // ingestion (one-based ordinal per bus in source order).
+            Field::new("shunt_id", dict_utf8(), false),
             // v0.13.0: optional stable identity (may equal shunt_id when mRID-backed)
             Field::new("mrid", DataType::Utf8, true),
         ]
@@ -1225,7 +1093,8 @@ pub fn switched_shunts_schema() -> Schema {
 pub fn switched_shunt_banks_schema() -> Schema {
     Schema::new_with_metadata(
         vec![
-            Field::new("shunt_id", DataType::Int32, false),
+            // Many banks may reference the same parent; join on decoded strings.
+            Field::new("shunt_id", dict_utf8(), false),
             Field::new("bank_id", DataType::Int32, false),
             Field::new("b_mvar", DataType::Float64, false),
             Field::new("status", DataType::Boolean, false),
@@ -1260,6 +1129,9 @@ pub fn scenario_context_schema() -> Schema {
             Field::new("load_forecast_error_pct", DataType::Float64, true), // for hour-ahead cases
             Field::new("created_timestamp_utc", utc_timestamp_type(), false),
             Field::new("params", map_string_f64(), true),
+            Field::new("hour_ahead_uncertainty_band", DataType::Float64, true),
+            Field::new("commitment_source", DataType::Utf8, true),
+            Field::new("real_time_discovery", DataType::Boolean, true),
         ],
         schema_metadata(),
     )
@@ -1267,8 +1139,7 @@ pub fn scenario_context_schema() -> Schema {
 
 /// Optional `protection_contingencies` table schema (v0.11.0+).
 ///
-/// Deprecated for new RAS writes in v0.12.0+. Retained for backward-compatible reads
-/// and deterministic migration into `remedial_action_schemes`.
+/// Use `remedial_action_schemes` for new RAS writes.
 ///
 /// One row per protection-driven contingency event, keyed to a `contingencies.contingency_id`.
 /// Implements the layered model from
@@ -1310,16 +1181,8 @@ pub fn protection_contingencies_schema() -> Schema {
     )
 }
 
-/// Optional `topology_changes` table schema (v0.11.0+).
-///
-/// Deprecated for new RAS writes in v0.12.0+. Retained for backward-compatible reads
-/// and deterministic migration into `remedial_action_schemes` action sets.
-///
-/// One row per resulting topology delta. `provenance` discriminates planning intent
-/// (`declared`, emitted by Phase 0 producers) from a future solver-derived delta (`solved`).
-///
-/// v0.12.3 adds nullable `change_source` and `applied_phase` dictionary columns for SAL
-/// Baseline upgrade tracking (e.g. `SAL_CIM_Upgrade`, `Jan_to_June_Baseline`).
+/// Optional post-event topology deltas. `provenance` distinguishes planning
+/// intent (`declared`) from solver-derived changes (`solved`).
 pub fn topology_changes_schema() -> Schema {
     Schema::new_with_metadata(
         vec![
@@ -1333,10 +1196,22 @@ pub fn topology_changes_schema() -> Schema {
             Field::new("resulting_islands", resulting_islands_type(), true),
             Field::new("isolated_element_count", DataType::Int32, true),
             Field::new("summary", DataType::Utf8, true),
-            // declared (planning intent, Phase 0) | solved (solver-derived, future).
             Field::new("provenance", dict_utf8(), true),
             Field::new("params", map_string_f64(), true),
-            // v0.12.3: baseline change tracking
+        ],
+        schema_metadata(),
+    )
+}
+
+/// Optional SAL upgrade audit keyed by `topology_change_id` within this table.
+pub fn model_upgrade_audit_schema() -> Schema {
+    Schema::new_with_metadata(
+        vec![
+            Field::new("topology_change_id", DataType::Int32, false),
+            Field::new("change_type", dict_utf8(), false),
+            Field::new("affected_bus_ids", int32_list_type(), false),
+            Field::new("summary", DataType::Utf8, true),
+            Field::new("params", map_string_f64(), true),
             Field::new("change_source", dict_utf8(), true),
             Field::new("applied_phase", dict_utf8(), true),
         ],
@@ -1427,16 +1302,11 @@ pub fn transformers_2w_schema() -> Schema {
             Field::new("rate_b", DataType::Float64, false),
             Field::new("rate_c", DataType::Float64, false),
             Field::new("status", DataType::Boolean, false),
-            Field::new("name", dict_utf8_u32(), true),
+            Field::new("name", dict_utf8(), true),
             Field::new("from_nominal_kv", DataType::Float64, false),
             Field::new("to_nominal_kv", DataType::Float64, false),
             // v0.12.2: stable CIM mRID (PowerTransformer.base.m_rid etc.)
             Field::new("mrid", DataType::Utf8, true),
-            // v0.14.1: trailing nullable facility membership (null = unknown).
-            Field::new("is_secured", DataType::Boolean, true),
-            Field::new("is_bes", DataType::Boolean, true),
-            Field::new("is_bps", DataType::Boolean, true),
-            Field::new("is_bptf", DataType::Boolean, true),
         ]
         .into_iter()
         .chain(tap_control_fields())
@@ -1469,17 +1339,12 @@ pub fn transformers_3w_schema() -> Schema {
             Field::new("rate_b", DataType::Float64, false),
             Field::new("rate_c", DataType::Float64, false),
             Field::new("status", DataType::Boolean, false),
-            Field::new("name", dict_utf8_u32(), true),
+            Field::new("name", dict_utf8(), true),
             Field::new("nominal_kv_h", DataType::Float64, false),
             Field::new("nominal_kv_m", DataType::Float64, false),
             Field::new("nominal_kv_l", DataType::Float64, false),
             // v0.12.2: stable CIM mRID (PowerTransformer.base.m_rid etc.)
             Field::new("mrid", DataType::Utf8, true),
-            // v0.14.1: trailing nullable facility membership (null = unknown).
-            Field::new("is_secured", DataType::Boolean, true),
-            Field::new("is_bes", DataType::Boolean, true),
-            Field::new("is_bps", DataType::Boolean, true),
-            Field::new("is_bptf", DataType::Boolean, true),
         ]
         .into_iter()
         .chain(tap_control_fields())
@@ -1531,17 +1396,26 @@ pub fn contingencies_schema() -> Schema {
         vec![
             Field::new("contingency_id", dict_utf8(), false),
             Field::new("elements", contingencies_elements_type(), false),
-            // v0.9.0: operational-outcome columns (nullable; null in planning/stub files)
+            // Optional NERC-oriented annotation. Null = untagged, not invalid.
+            Field::new("tpl_category", dict_utf8(), true),
+            // Never-trim marker. Null = infer from protection / study list.
+            Field::new("reserved", DataType::Boolean, true),
+        ],
+        schema_metadata(),
+    )
+}
+
+/// Optional solver analysis, one row per evaluated contingency. Omit in planning files.
+pub fn contingency_outcomes_schema() -> Schema {
+    Schema::new_with_metadata(
+        vec![
+            Field::new("contingency_id", dict_utf8(), false),
             Field::new("risk_score", DataType::Float64, true),
             Field::new("cleared_by_reserves", DataType::Boolean, true),
             Field::new("voltage_collapse_flag", DataType::Boolean, true),
             Field::new("recovery_possible", DataType::Boolean, true),
             Field::new("recovery_time_min", DataType::Float64, true),
             Field::new("greedy_reserve_summary", DataType::Utf8, true),
-            // v0.14.0: optional NERC-oriented annotation. Null = untagged, not invalid.
-            Field::new("tpl_category", dict_utf8(), true),
-            // v0.14.0: never-trim marker. Null = infer from protection / study list.
-            Field::new("reserved", DataType::Boolean, true),
         ],
         schema_metadata(),
     )
@@ -1875,7 +1749,7 @@ pub fn computational_load_profiles_schema() -> Schema {
                 ride_through_requirement_struct_type(),
                 true,
             ),
-            // v0.14.6 trailing parametric screening fields. All nullable.
+            // Nullable parametric screening fields.
             // Fractions are 0–1 shares of facility P, not the 0–100 it_load_percent scale.
             Field::new("it_pe_fraction", DataType::Float64, true),
             Field::new("cooling_fraction", DataType::Float64, true),
@@ -1884,9 +1758,7 @@ pub fn computational_load_profiles_schema() -> Schema {
             Field::new("multi_sag_window_s", DataType::Float64, true),
             // Open string tag. See KNOWN_ENVELOPE_PRESETS. No embedded curve.
             Field::new("envelope_preset", DataType::Utf8, true),
-            // Unix seconds. Not an Arrow timestamp, so a missing value stays null
-            // without a timezone sentinel.
-            Field::new("model_verified_unix", DataType::Int64, true),
+            Field::new("model_verified_utc", utc_timestamp_type(), true),
             Field::new("qualified_change_pending", DataType::Boolean, true),
         ],
         schema_metadata(),
@@ -1958,7 +1830,7 @@ pub fn switch_detail_schema() -> Schema {
     Schema::new_with_metadata(
         vec![
             Field::new("switch_id", dict_utf8(), false),
-            Field::new("name", dict_utf8_u32(), true),
+            Field::new("name", dict_utf8(), true),
             Field::new("switch_type", dict_utf8(), false),
             Field::new("is_open", DataType::Boolean, true),
             Field::new("normal_open", DataType::Boolean, true),
@@ -2103,10 +1975,8 @@ pub fn switched_shunts_solved_schema() -> Schema {
         vec![
             // Foreign key into switched_shunts.bus_id — must be present.
             Field::new("bus_id", DataType::Int32, false),
-            // Stable per-bank identifier matching switched_shunts.shunt_id.
-            // Nullable when source data lacks a stable bank mRID; bus_id alone
-            // is insufficient for disambiguation when multiple banks exist at a bus.
-            Field::new("shunt_id", dict_utf8(), true),
+            // Carry switched_shunts.shunt_id unchanged, including synthetic IDs.
+            Field::new("shunt_id", dict_utf8(), false),
             // Energized step index after Newton-Raphson convergence (1-indexed).
             // Corresponds to switched_shunts.b_steps[current_step_solved - 1].
             Field::new("current_step_solved", DataType::Int32, true),
@@ -2188,10 +2058,7 @@ pub fn computational_load_table_schemas() -> Vec<(&'static str, Schema)> {
     )]
 }
 
-/// Returns optional solved-state table schemas in deterministic order (v0.8.4+).
-///
-/// These tables are appended after all other optional root columns when
-/// `case_mode = solved_snapshot`.
+/// Returns the base solved-state group. Other solver tables are independently optional.
 pub fn solved_state_table_schemas() -> Vec<(&'static str, Schema)> {
     vec![
         (TABLE_BUSES_SOLVED, buses_solved_schema()),
@@ -2203,7 +2070,7 @@ pub fn solved_state_table_schemas() -> Vec<(&'static str, Schema)> {
     ]
 }
 
-/// Returns all required table schemas in canonical v0.7.1 order.
+/// Returns the 19 required table schemas in canonical writer order.
 pub fn all_table_schemas() -> Vec<(&'static str, Schema)> {
     vec![
         (TABLE_METADATA, metadata_schema()),
@@ -2224,6 +2091,7 @@ pub fn all_table_schemas() -> Vec<(&'static str, Schema)> {
         (TABLE_CONTINGENCIES, contingencies_schema()),
         (TABLE_INTERFACES, interfaces_schema()),
         (TABLE_DYNAMICS_MODELS, dynamics_models_schema()),
+        (TABLE_DC_CONVERTERS, dc_converters_schema()),
     ]
 }
 
@@ -2238,6 +2106,10 @@ pub fn table_schema(table_name: &str) -> Option<Schema> {
         TABLE_DC_CONVERTERS => Some(dc_converters_schema()),
         TABLE_GENERATORS => Some(generators_schema()),
         TABLE_SCENARIO_CONTEXT => Some(scenario_context_schema()),
+        TABLE_FACILITY_MEMBERSHIPS => Some(facility_memberships_schema()),
+        TABLE_CONTINGENCY_OUTCOMES => Some(contingency_outcomes_schema()),
+        TABLE_SAL_PROVENANCE => Some(sal_provenance_schema()),
+        TABLE_MODEL_UPGRADE_AUDIT => Some(model_upgrade_audit_schema()),
         TABLE_LOADS => Some(loads_schema()),
         TABLE_FIXED_SHUNTS => Some(fixed_shunts_schema()),
         TABLE_SWITCHED_SHUNTS => Some(switched_shunts_schema()),
@@ -2263,7 +2135,6 @@ pub fn table_schema(table_name: &str) -> Option<Schema> {
         TABLE_CONNECTIVITY_NODES => Some(connectivity_nodes_schema()),
         TABLE_DIAGRAM_OBJECTS => Some(diagram_objects_schema()),
         TABLE_DIAGRAM_POINTS => Some(diagram_points_schema()),
-        TABLE_DYNAMICS => Some(dynamics_models_schema()),
         TABLE_BUSES_SOLVED => Some(buses_solved_schema()),
         TABLE_GENERATORS_SOLVED => Some(generators_solved_schema()),
         TABLE_SWITCHED_SHUNTS_SOLVED => Some(switched_shunts_solved_schema()),
@@ -2274,118 +2145,9 @@ pub fn table_schema(table_name: &str) -> Option<Schema> {
     }
 }
 
-/// Solved-snapshot dialect of `multi_section_lines` (v0.12.4 read compatibility).
-///
-/// Current solved-snapshot exporters emit a per-section row layout for this table
-/// instead of the canonical per-line layout. Generic readers accept both; writers
-/// in this crate always emit the canonical layout.
-pub fn multi_section_lines_snapshot_dialect_schema() -> Schema {
-    Schema::new_with_metadata(
-        vec![
-            Field::new("line_id", DataType::Int32, true),
-            Field::new("parent_line_id", DataType::Int32, true),
-            Field::new("section_index", DataType::Int32, true),
-            Field::new("section_branch_id", DataType::Int32, true),
-            Field::new("from_bus_id", DataType::Int32, true),
-            Field::new("to_bus_id", DataType::Int32, true),
-            Field::new("status", DataType::Boolean, true),
-            Field::new("name", DataType::Utf8, true),
-        ],
-        schema_metadata(),
-    )
-}
-
-/// Solved-snapshot dialect of `dc_lines_2w` (v0.12.4 read compatibility).
-///
-/// Current solved-snapshot exporters emit a solver-oriented MW-setpoint layout
-/// for this table. Generic readers accept both; writers in this crate always
-/// emit the canonical layout.
-pub fn dc_lines_2w_snapshot_dialect_schema() -> Schema {
-    Schema::new_with_metadata(
-        vec![
-            Field::new("dc_line_id", DataType::Int32, true),
-            Field::new("from_bus_id", DataType::Int32, true),
-            Field::new("to_bus_id", DataType::Int32, true),
-            Field::new("status", DataType::Boolean, true),
-            Field::new("is_vsc", DataType::Boolean, true),
-            Field::new("control_mode", DataType::Utf8, true),
-            Field::new("name", DataType::Utf8, true),
-            Field::new("p_setpoint_mw", DataType::Float64, true),
-            Field::new("p_min_mw", DataType::Float64, true),
-            Field::new("p_max_mw", DataType::Float64, true),
-            Field::new("loss_factor", DataType::Float64, true),
-        ],
-        schema_metadata(),
-    )
-}
-
-/// Solved-snapshot dialect of `switched_shunt_banks` (v0.12.4 read compatibility).
-///
-/// Current solved-snapshot exporters emit a per-bank control layout for this table.
-/// Generic readers accept both; writers in this crate always emit the canonical layout.
-pub fn switched_shunt_banks_snapshot_dialect_schema() -> Schema {
-    Schema::new_with_metadata(
-        vec![
-            Field::new("bank_id", DataType::Int32, true),
-            Field::new("bus_id", DataType::Int32, true),
-            Field::new("status", DataType::Boolean, true),
-            Field::new("v_low", DataType::Float64, true),
-            Field::new("v_high", DataType::Float64, true),
-            Field::new(
-                "b_steps",
-                DataType::List(Arc::new(Field::new("item", DataType::Float64, true))),
-                true,
-            ),
-            Field::new("current_step", DataType::Int32, true),
-            Field::new("name", DataType::Utf8, true),
-        ],
-        schema_metadata(),
-    )
-}
-
-/// Solved-snapshot dialect of `generators_solved` (v0.12.4 read compatibility).
-///
-/// Current solved-snapshot exporters omit the per-unit output columns and emit
-/// solver-native MW/MVAR fields directly after the identity columns. Generic
-/// readers accept both; writers in this crate always emit the canonical layout.
-pub fn generators_solved_snapshot_dialect_schema() -> Schema {
-    Schema::new_with_metadata(
-        vec![
-            Field::new("bus_id", DataType::Int32, false),
-            Field::new("id", dict_utf8(), false),
-            Field::new("p_mw", DataType::Float64, true),
-            Field::new("q_mvar", DataType::Float64, true),
-            Field::new("status", DataType::Boolean, true),
-        ],
-        schema_metadata(),
-    )
-}
-
-/// Returns accepted schema variants for a table, canonical layout first.
-///
-/// Most tables have a single canonical layout. Three optional extension tables
-/// additionally accept a solved-snapshot dialect emitted by current solver
-/// exports (v0.12.4). Readers match by field names against each variant in
-/// order; writers must always use the canonical (first) layout.
+/// The single canonical layout for a known table, or an empty list for an extension.
 pub fn table_schema_variants(table_name: &str) -> Vec<Schema> {
-    let mut variants = Vec::new();
-    if let Some(canonical) = table_schema(table_name) {
-        variants.push(canonical);
-    }
-    match table_name {
-        TABLE_MULTI_SECTION_LINES => {
-            variants.push(multi_section_lines_snapshot_dialect_schema());
-        }
-        TABLE_DC_LINES_2W => variants.push(dc_lines_2w_snapshot_dialect_schema()),
-        TABLE_SWITCHED_SHUNT_BANKS => {
-            variants.push(switched_shunt_banks_snapshot_dialect_schema());
-        }
-        TABLE_GENERATORS_SOLVED => {
-            variants.push(generators_solved_snapshot_dialect_schema());
-        }
-        _ => {}
-    }
-    variants
+    table_schema(table_name).into_iter().collect()
 }
 
 /// Backward-compatible alias retained for older call sites.
@@ -2413,94 +2175,88 @@ mod tests {
         normalize_facts_device_type, perc1_params_struct_type, reconnection_params_struct_fields,
         reconnection_params_struct_type, table_schema,
     };
-    use arrow::datatypes::DataType;
+    use arrow::datatypes::{DataType, Field, Schema, TimeUnit};
+
+    fn assert_fields(schema: &Schema, expected: &[(&str, DataType, bool)]) {
+        assert_eq!(schema.fields().len(), expected.len());
+        for (field, (name, ty, nullable)) in schema.fields().iter().zip(expected) {
+            assert_eq!(field.name(), *name);
+            assert_eq!(field.data_type(), ty, "{name}");
+            assert_eq!(field.is_nullable(), *nullable, "{name}");
+        }
+    }
 
     #[test]
-    fn v010_schema_contract_spot_check() {
-        // contingencies: 2 base + 6 operational outcome + 2 v0.14 funnel columns
-        let c = contingencies_schema();
-        assert_eq!(c.fields().len(), 10, "contingencies should have 10 fields");
-        assert_eq!(c.field(0).name(), "contingency_id");
-        assert_eq!(c.field(2).name(), "risk_score");
-        assert_eq!(c.field(7).name(), "greedy_reserve_summary");
-        assert_eq!(c.field(8).name(), "tpl_category");
-        assert!(c.field(8).is_nullable());
-        assert_eq!(c.field(9).name(), "reserved");
-        assert!(c.field(9).is_nullable());
-
-        let dm = dynamics_models_schema();
-        assert_eq!(dm.fields().len(), 6);
-        assert_eq!(dm.field(4).name(), "perc1_params");
-        assert_eq!(dm.field(4).data_type(), &perc1_params_struct_type());
-
-        // scenario_context resolvable via table_schema() but absent from all_table_schemas()
-        assert!(
-            table_schema("scenario_context").is_some(),
-            "scenario_context must resolve via table_schema()"
-        );
-        let all = all_table_schemas();
-        assert!(
-            !all.iter().any(|(n, _)| *n == "scenario_context"),
-            "scenario_context must NOT appear in all_table_schemas()"
-        );
-        assert_eq!(
-            all.len(),
-            18,
-            "all_table_schemas() must return 18 canonical tables"
-        );
-
-        assert!(
-            table_schema("computational_load_profiles").is_some(),
-            "computational_load_profiles must resolve via table_schema()"
-        );
-
-        // v0.11.0 optional protection tables resolve via table_schema() but stay out of
-        // all_table_schemas() (optional, like scenario_context / facts_devices).
-        assert!(
-            table_schema("protection_contingencies").is_some(),
-            "protection_contingencies must resolve via table_schema()"
-        );
-        assert!(
-            table_schema("topology_changes").is_some(),
-            "topology_changes must resolve via table_schema()"
-        );
-        assert!(
-            table_schema("remedial_action_schemes").is_some(),
-            "remedial_action_schemes must resolve via table_schema()"
-        );
-        assert!(
-            table_schema("contingency_island_analysis").is_some(),
-            "contingency_island_analysis must resolve via table_schema()"
-        );
-        assert!(
-            table_schema("contingency_sequences").is_some(),
-            "contingency_sequences must resolve via table_schema()"
-        );
-        assert!(
-            table_schema("dc_converters").is_some(),
-            "dc_converters must resolve via table_schema()"
-        );
-        assert!(
-            !all.iter().any(|(n, _)| *n == "protection_contingencies"
-                || *n == "topology_changes"
-                || *n == "remedial_action_schemes"
-                || *n == "contingency_island_analysis"
-                || *n == "contingency_sequences"
-                || *n == "dc_converters"),
-            "optional extension tables must NOT appear in all_table_schemas()"
-        );
-
-        assert_eq!(
-            SUPPORTED_RPF_VERSIONS,
-            &["v0.14.6", "0.14.6", "v0.14.5", "0.14.5"]
-        );
-        assert!(!SUPPORTED_RPF_VERSIONS.contains(&"v0.14.4"));
-        assert!(!SUPPORTED_RPF_VERSIONS.contains(&"v0.14.3"));
-        assert!(!SUPPORTED_RPF_VERSIONS.contains(&"v0.13.0"));
-        assert_eq!(RPF_VERSION, "v0.14.6");
+    fn canonical_version_and_required_root_order() {
+        assert_eq!(SUPPORTED_RPF_VERSIONS, &["v0.14.7", "0.14.7"]);
+        assert_eq!(RPF_VERSION, "v0.14.7");
         assert_eq!(SCHEMA_VERSION, RPF_VERSION);
+        assert!(super::BRANDING.contains(RPF_VERSION));
+        let required = all_table_schemas();
+        assert_eq!(
+            required.iter().map(|(name, _)| *name).collect::<Vec<_>>(),
+            [
+                "metadata",
+                "buses",
+                "branches",
+                "multi_section_lines",
+                "dc_lines_2w",
+                "generators",
+                "loads",
+                "fixed_shunts",
+                "switched_shunts",
+                "switched_shunt_banks",
+                "transformers_2w",
+                "transformers_3w",
+                "areas",
+                "zones",
+                "owners",
+                "contingencies",
+                "interfaces",
+                "dynamics_models",
+                "dc_converters"
+            ]
+        );
+        for (name, schema) in required {
+            assert_eq!(schema.metadata()[super::METADATA_KEY_VERSION], RPF_VERSION);
+            assert_eq!(
+                schema.metadata()[super::METADATA_KEY_RPF_VERSION],
+                RPF_VERSION
+            );
+            assert_eq!(super::table_schema_variants(name), [schema], "{name}");
+        }
+        assert!(table_schema("dynamics").is_none());
         assert_eq!(dc_lines_2w_schema().fields().len(), 15);
         assert_eq!(dc_converters_schema().fields().len(), 22);
+    }
+
+    #[test]
+    fn contingency_outcomes_are_separate_from_definitions() {
+        assert_fields(
+            &contingencies_schema(),
+            &[
+                ("contingency_id", dict_utf8(), false),
+                ("elements", super::contingencies_elements_type(), false),
+                ("tpl_category", dict_utf8(), true),
+                ("reserved", DataType::Boolean, true),
+            ],
+        );
+        assert_fields(
+            &super::contingency_outcomes_schema(),
+            &[
+                ("contingency_id", dict_utf8(), false),
+                ("risk_score", DataType::Float64, true),
+                ("cleared_by_reserves", DataType::Boolean, true),
+                ("voltage_collapse_flag", DataType::Boolean, true),
+                ("recovery_possible", DataType::Boolean, true),
+                ("recovery_time_min", DataType::Float64, true),
+                ("greedy_reserve_summary", DataType::Utf8, true),
+            ],
+        );
+    }
+
+    #[test]
+    fn reconnection_params_preserve_restore_fields() {
         assert_eq!(
             reconnection_params_struct_fields()[4].name(),
             "restore_fraction"
@@ -2540,23 +2296,28 @@ mod tests {
     }
 
     #[test]
-    fn snapshot_dialect_variants_are_registered() {
+    fn optional_tables_have_one_canonical_layout() {
         for table in [
-            "multi_section_lines",
-            "dc_lines_2w",
-            "switched_shunt_banks",
+            "scenario_context",
+            "computational_load_profiles",
+            "protection_contingencies",
+            "topology_changes",
+            "remedial_action_schemes",
+            "contingency_island_analysis",
+            "contingency_sequences",
             "generators_solved",
+            "connectivity_groups",
+            "facility_memberships",
+            "contingency_outcomes",
+            "sal_provenance",
+            "model_upgrade_audit",
         ] {
-            let variants = super::table_schema_variants(table);
-            assert_eq!(variants.len(), 2, "{table} must expose canonical + dialect");
             assert_eq!(
-                variants[0],
-                table_schema(table).unwrap(),
-                "{table} canonical variant must come first"
+                super::table_schema_variants(table),
+                [table_schema(table).unwrap()],
+                "{table}"
             );
         }
-        // Single-layout tables expose exactly the canonical schema.
-        assert_eq!(super::table_schema_variants("buses").len(), 1);
         assert!(super::table_schema_variants("nonexistent_table").is_empty());
     }
 
@@ -2620,7 +2381,7 @@ mod tests {
     }
 
     #[test]
-    fn protection_tables_match_v011_contract() {
+    fn protection_tables_reference_post_event_changes_only() {
         let pc = super::protection_contingencies_schema();
         assert_eq!(pc.fields().len(), 12);
         assert_eq!(pc.field(0).name(), "contingency_id");
@@ -2641,7 +2402,7 @@ mod tests {
         assert!(pc.field(10).is_nullable());
 
         let tc = super::topology_changes_schema();
-        assert_eq!(tc.fields().len(), 11);
+        assert_eq!(tc.fields().len(), 9);
         assert_eq!(tc.field(0).name(), "topology_change_id");
         assert!(!tc.field(0).is_nullable());
         assert_eq!(tc.field(2).name(), "change_type");
@@ -2650,18 +2411,9 @@ mod tests {
         assert!(!tc.field(3).is_nullable());
         assert_eq!(tc.field(7).name(), "provenance");
         assert!(tc.field(7).is_nullable());
-        assert_eq!(tc.field(9).name(), "change_source");
-        assert!(tc.field(9).is_nullable());
-        assert_eq!(
-            tc.field(9).data_type(),
-            &DataType::Dictionary(Box::new(DataType::Int32), Box::new(DataType::Utf8),)
-        );
-        assert_eq!(tc.field(10).name(), "applied_phase");
-        assert!(tc.field(10).is_nullable());
-        assert_eq!(
-            tc.field(10).data_type(),
-            &DataType::Dictionary(Box::new(DataType::Int32), Box::new(DataType::Utf8),)
-        );
+        assert_eq!(tc.field(8).name(), "params");
+        assert!(tc.field_with_name("change_source").is_err());
+        assert!(tc.field_with_name("applied_phase").is_err());
 
         // helper ordering: protection_contingencies before topology_changes
         let with_topo = super::protection_table_schemas(true);
@@ -2674,9 +2426,9 @@ mod tests {
     }
 
     #[test]
-    fn metadata_schema_v0130_clean_cut() {
+    fn metadata_retains_solver_counters_and_moves_lineage_and_advisories() {
         let meta = super::metadata_schema();
-        assert_eq!(meta.fields().len(), 47);
+        assert_eq!(meta.fields().len(), 34);
         // No psse_version; provenance trio after frequency_hz
         assert!(meta.field_with_name("psse_version").is_err());
         assert_eq!(meta.field(2).name(), "source_format");
@@ -2687,35 +2439,127 @@ mod tests {
         assert_eq!(meta.field(6).data_type(), &super::utc_timestamp_type());
         assert_eq!(meta.field(10).name(), "snapshot_timestamp_utc");
         assert_eq!(meta.field(10).data_type(), &super::utc_timestamp_type());
-        // Baseline provenance rename
-        assert_eq!(meta.field(37).name(), "baseline_source_case_id");
-        assert_eq!(meta.field(37).data_type(), &DataType::Utf8);
-        assert!(meta.field(37).is_nullable());
         assert!(meta.field_with_name("original_sentinel_case_id").is_err());
-        assert_eq!(meta.field(38).name(), "original_model_version");
-        assert_eq!(meta.field(39).name(), "target_baseline_version");
-        assert_eq!(meta.field(40).name(), "is_sal_enhanced");
-        assert_eq!(meta.field(40).data_type(), &DataType::Boolean);
-        assert_eq!(meta.field(41).name(), "sal_enhancement_timestamp");
-        assert_eq!(meta.field(41).data_type(), &super::utc_timestamp_type());
-        assert_eq!(meta.field(42).name(), "cim_model_version_used");
-        assert_eq!(meta.field(43).name(), "planning_ready");
-        assert_eq!(meta.field(44).name(), "upgrade_summary");
-        assert_eq!(meta.field(45).name(), "convergence_time_ms");
-        assert_eq!(meta.field(45).data_type(), &DataType::Float64);
-        assert_eq!(meta.field(46).name(), "convergence_iterations");
-        assert_eq!(meta.field(46).data_type(), &DataType::Int32);
-        assert!(meta.field(46).is_nullable());
+        assert_eq!(
+            meta.field(30),
+            &Field::new("solver_q_limit_infeasible_count", DataType::Int32, true)
+        );
+        assert_eq!(
+            meta.field(31),
+            &Field::new("pv_to_pq_switch_count", DataType::Int32, true)
+        );
+
+        let sal = super::sal_provenance_schema();
+        assert_fields(
+            &sal,
+            &[
+                ("baseline_source_case_id", DataType::Utf8, true),
+                ("original_model_version", DataType::Utf8, true),
+                ("target_baseline_version", DataType::Utf8, true),
+                ("is_sal_enhanced", DataType::Boolean, true),
+                (
+                    "sal_enhancement_timestamp",
+                    super::utc_timestamp_type(),
+                    true,
+                ),
+                ("cim_model_version_used", DataType::Utf8, true),
+                ("planning_ready", DataType::Boolean, true),
+                ("upgrade_summary", DataType::Utf8, true),
+                ("convergence_time_ms", DataType::Float64, true),
+                ("convergence_iterations", DataType::Int32, true),
+            ],
+        );
+        let scenario = super::scenario_context_schema();
+        assert_eq!(scenario.fields().len(), 18);
+        assert_eq!(
+            scenario.field(13),
+            &Field::new("created_timestamp_utc", super::utc_timestamp_type(), false)
+        );
+        assert_eq!(
+            scenario.field(15),
+            &Field::new("hour_ahead_uncertainty_band", DataType::Float64, true)
+        );
+        assert_eq!(
+            scenario.field(16),
+            &Field::new("commitment_source", DataType::Utf8, true)
+        );
+        assert_eq!(
+            scenario.field(17),
+            &Field::new("real_time_discovery", DataType::Boolean, true)
+        );
+        for field in sal.fields().iter().chain(&scenario.fields()[15..]) {
+            assert!(
+                meta.field_with_name(field.name()).is_err(),
+                "{}",
+                field.name()
+            );
+        }
     }
 
     #[test]
-    fn topology_changes_v0123_change_tracking_columns() {
-        let tc = super::topology_changes_schema();
-        let dict = DataType::Dictionary(Box::new(DataType::Int32), Box::new(DataType::Utf8));
-        assert_eq!(tc.field(9).name(), "change_source");
-        assert_eq!(tc.field(9).data_type(), &dict);
-        assert_eq!(tc.field(10).name(), "applied_phase");
-        assert_eq!(tc.field(10).data_type(), &dict);
+    fn upgrade_audit_has_no_post_event_fields() {
+        assert_fields(
+            &super::model_upgrade_audit_schema(),
+            &[
+                ("topology_change_id", DataType::Int32, false),
+                ("change_type", dict_utf8(), false),
+                ("affected_bus_ids", super::int32_list_type(), false),
+                ("summary", DataType::Utf8, true),
+                ("params", super::map_string_f64(), true),
+                ("change_source", dict_utf8(), true),
+                ("applied_phase", dict_utf8(), true),
+            ],
+        );
+    }
+
+    #[test]
+    fn sidecar_features_follow_table_ownership() {
+        use super::TableOwnership::{Converter, Solver};
+        for (name, feature, owner) in [
+            (
+                super::TABLE_FACILITY_MEMBERSHIPS,
+                super::METADATA_KEY_FEATURE_FACILITY_MEMBERSHIPS,
+                Converter,
+            ),
+            (
+                super::TABLE_CONTINGENCY_OUTCOMES,
+                super::METADATA_KEY_FEATURE_CONTINGENCY_OUTCOMES,
+                Solver,
+            ),
+            (
+                super::TABLE_SAL_PROVENANCE,
+                super::METADATA_KEY_FEATURE_SAL_PROVENANCE,
+                Converter,
+            ),
+            (
+                super::TABLE_MODEL_UPGRADE_AUDIT,
+                super::METADATA_KEY_FEATURE_MODEL_UPGRADE_AUDIT,
+                Converter,
+            ),
+            (
+                super::TABLE_SCENARIO_CONTEXT,
+                super::METADATA_KEY_FEATURE_SCENARIO_CONTEXT,
+                Converter,
+            ),
+            (
+                super::TABLE_CONNECTIVITY_GROUPS,
+                super::METADATA_KEY_FEATURE_CONNECTIVITY_GROUPS,
+                Converter,
+            ),
+            (
+                super::TABLE_Q_LIMITS_SOLVED,
+                super::METADATA_KEY_FEATURE_Q_LIMITS_SOLVED,
+                Solver,
+            ),
+        ] {
+            assert_eq!(feature, format!("raptrix.features.{name}"));
+            assert_eq!(super::table_ownership(name), owner, "{name}");
+            assert_eq!(
+                super::is_solver_root_metadata_key(feature),
+                owner == Solver,
+                "{feature}"
+            );
+        }
     }
 
     #[test]
@@ -2772,20 +2616,20 @@ mod tests {
         let transformers_2w = super::transformers_2w_schema();
         assert!(!transformers_2w.field(20).is_nullable());
         assert!(!transformers_2w.field(21).is_nullable());
-        assert_eq!(transformers_2w.field(27).name(), "tap_min");
-        assert!(transformers_2w.field(27).is_nullable());
-        assert_eq!(transformers_2w.field(29).name(), "tap_limit_unit");
-        assert_eq!(transformers_2w.field(32).name(), "tap_control_mode");
-        assert_eq!(transformers_2w.fields().len(), 35);
+        assert_eq!(transformers_2w.field(23).name(), "tap_min");
+        assert!(transformers_2w.field(23).is_nullable());
+        assert_eq!(transformers_2w.field(25).name(), "tap_limit_unit");
+        assert_eq!(transformers_2w.field(28).name(), "tap_control_mode");
+        assert_eq!(transformers_2w.fields().len(), 31);
 
         let transformers_3w = super::transformers_3w_schema();
         assert!(!transformers_3w.field(21).is_nullable());
         assert!(!transformers_3w.field(22).is_nullable());
         assert!(!transformers_3w.field(23).is_nullable());
-        assert_eq!(transformers_3w.field(29).name(), "tap_min");
-        assert_eq!(transformers_3w.field(31).name(), "tap_limit_unit");
-        assert_eq!(transformers_3w.field(34).name(), "tap_control_mode");
-        assert_eq!(transformers_3w.fields().len(), 37);
+        assert_eq!(transformers_3w.field(25).name(), "tap_min");
+        assert_eq!(transformers_3w.field(27).name(), "tap_limit_unit");
+        assert_eq!(transformers_3w.field(30).name(), "tap_control_mode");
+        assert_eq!(transformers_3w.fields().len(), 33);
     }
 
     #[test]
@@ -2806,6 +2650,37 @@ mod tests {
         assert!(loads.field(8).is_nullable());
         assert_eq!(loads.field(10).name(), "mrid");
         assert!(loads.field(10).is_nullable());
+    }
+
+    #[test]
+    fn equipment_names_and_shunt_keys_use_signed_dictionary_indices() {
+        let dict = DataType::Dictionary(Box::new(DataType::Int32), Box::new(DataType::Utf8));
+        for table in [
+            "branches",
+            "loads",
+            "transformers_2w",
+            "transformers_3w",
+            "switch_detail",
+        ] {
+            let schema = table_schema(table).unwrap();
+            assert_eq!(
+                schema.field_with_name("name").unwrap(),
+                &Field::new("name", dict.clone(), true),
+                "{table}"
+            );
+        }
+        for table in [
+            "switched_shunts",
+            "switched_shunt_banks",
+            "switched_shunts_solved",
+        ] {
+            let schema = table_schema(table).unwrap();
+            assert_eq!(
+                schema.field_with_name("shunt_id").unwrap(),
+                &Field::new("shunt_id", dict.clone(), false),
+                "{table}"
+            );
+        }
     }
 
     #[test]
@@ -2857,6 +2732,7 @@ mod tests {
         let dyn_schema = dynamics_models_schema();
         assert_eq!(dyn_schema.fields().len(), 6);
         assert_eq!(dyn_schema.field(4).name(), "perc1_params");
+        assert_eq!(dyn_schema.field(4).data_type(), &perc1_params_struct_type());
         assert_eq!(dyn_schema.field(5).name(), "classical_params");
         assert!(dyn_schema.field(5).is_nullable());
         assert_eq!(
@@ -2891,7 +2767,34 @@ mod tests {
     }
 
     #[test]
-    fn computational_load_profiles_v0131_trailing_columns() {
+    fn computational_load_instants_use_utc_microseconds() {
+        let utc = DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into()));
+        assert_eq!(super::utc_timestamp_type(), utc);
+        let cl = super::computational_load_profiles_schema();
+        assert!(cl.field_with_name("model_verified_unix").is_err());
+        assert_eq!(
+            cl.field_with_name("model_verified_utc")
+                .unwrap()
+                .data_type(),
+            &utc
+        );
+        let provenance = cl
+            .field_with_name("protection_settings_provenance")
+            .unwrap();
+        let DataType::Struct(fields) = provenance.data_type() else {
+            panic!("protection_settings_provenance must be a struct");
+        };
+        assert_eq!(fields[2].as_ref(), &Field::new("effective_date", utc, true));
+        assert_eq!(
+            cl.field_with_name("multi_sag_window_s")
+                .unwrap()
+                .data_type(),
+            &DataType::Float64
+        );
+    }
+
+    #[test]
+    fn computational_load_profiles_trailing_columns() {
         let cl = super::computational_load_profiles_schema();
         let names: Vec<_> = cl.fields().iter().map(|f| f.name().as_str()).collect();
         let ride_idx = names
@@ -2911,7 +2814,7 @@ mod tests {
         assert_eq!(names[ride_idx + 11], "multi_sag_count");
         assert_eq!(names[ride_idx + 12], "multi_sag_window_s");
         assert_eq!(names[ride_idx + 13], "envelope_preset");
-        assert_eq!(names[ride_idx + 14], "model_verified_unix");
+        assert_eq!(names[ride_idx + 14], "model_verified_utc");
         assert_eq!(names[ride_idx + 15], "qualified_change_pending");
         assert_eq!(cl.fields().len(), ride_idx + 16);
         for name in [
@@ -2921,7 +2824,7 @@ mod tests {
             "multi_sag_count",
             "multi_sag_window_s",
             "envelope_preset",
-            "model_verified_unix",
+            "model_verified_utc",
             "qualified_change_pending",
         ] {
             assert!(
@@ -3011,33 +2914,63 @@ mod tests {
     }
 
     #[test]
-    fn branches_schema_appends_facts_columns() {
+    fn branch_ends_are_nullable_and_separate_from_charging_and_facts() {
         let branches = branches_schema();
-        assert_eq!(branches.fields().len(), 36);
-        assert_eq!(branches.field(17).name(), "device_type");
-        assert_eq!(branches.field(18).name(), "control_mode");
-        assert_eq!(branches.field(19).name(), "control_target_flow_mw");
-        assert_eq!(branches.field(20).name(), "x_min_pu");
-        assert_eq!(branches.field(21).name(), "x_max_pu");
-        assert_eq!(branches.field(22).name(), "injected_voltage_mag_pu");
-        assert_eq!(branches.field(23).name(), "injected_voltage_angle_deg");
-        assert_eq!(branches.field(24).name(), "facts_params");
-        assert_eq!(branches.field(25).name(), "parent_line_id");
-        assert_eq!(branches.field(26).name(), "section_index");
-        assert_eq!(branches.field(27).name(), "mrid");
-        assert_eq!(branches.field(28).name(), "is_secured");
-        assert!(branches.field(28).is_nullable());
-        assert_eq!(branches.field(29).name(), "is_bes");
-        assert_eq!(branches.field(30).name(), "is_bps");
-        assert_eq!(branches.field(31).name(), "is_bptf");
-        assert!(branches.field(31).is_nullable());
-        assert_eq!(branches.field(32).name(), "g_from");
-        assert_eq!(branches.field(33).name(), "b_from");
-        assert_eq!(branches.field(34).name(), "g_to");
-        assert_eq!(branches.field(35).name(), "b_to");
-        assert_eq!(branches.field(32).data_type(), &DataType::Float64);
-        assert!(branches.field(35).is_nullable());
-        assert_eq!(branches.field(6).name(), "b_shunt");
+        assert_eq!(branches.fields().len(), 24);
+        assert_eq!(
+            branches.field(6),
+            &Field::new("b_shunt", DataType::Float64, false)
+        );
+        assert_eq!(branches.field(17).name(), "parent_line_id");
+        assert_eq!(branches.field(18).name(), "section_index");
+        assert_eq!(branches.field(19).name(), "mrid");
+        for (i, name) in ["g_from", "b_from", "g_to", "b_to"].into_iter().enumerate() {
+            assert_eq!(
+                branches.field(20 + i),
+                &Field::new(name, DataType::Float64, true)
+            );
+        }
+        for name in [
+            "device_type",
+            "control_mode",
+            "control_target_flow_mw",
+            "x_min_pu",
+            "x_max_pu",
+            "injected_voltage_mag_pu",
+            "injected_voltage_angle_deg",
+            "facts_params",
+        ] {
+            assert!(branches.field_with_name(name).is_err(), "{name}");
+        }
+    }
+
+    #[test]
+    fn facility_memberships_are_sparse_with_plain_utf8_tags() {
+        let tags = DataType::List(Field::new("item", DataType::Utf8, false).into());
+        assert_fields(
+            &super::facility_memberships_schema(),
+            &[
+                ("equipment_kind", dict_utf8(), false),
+                ("equipment_id", DataType::Utf8, false),
+                ("mrid", DataType::Utf8, true),
+                ("is_secured", DataType::Boolean, true),
+                ("is_bes", DataType::Boolean, true),
+                ("is_bps", DataType::Boolean, true),
+                ("is_bptf", DataType::Boolean, true),
+                ("tags", tags, true),
+            ],
+        );
+        for table in [
+            "branches",
+            "transformers_2w",
+            "transformers_3w",
+            "multi_section_lines",
+        ] {
+            let schema = table_schema(table).unwrap();
+            for name in ["is_secured", "is_bes", "is_bps", "is_bptf"] {
+                assert!(schema.field_with_name(name).is_err(), "{table}.{name}");
+            }
+        }
     }
 
     #[test]

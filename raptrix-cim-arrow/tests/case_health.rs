@@ -4,12 +4,39 @@
 
 //! Case-health inspector tests (fixtures + optional PSS/E golden RPFs).
 
+mod common;
+
 use std::path::{Path, PathBuf};
 
+use arrow::ipc::reader::FileReader;
 use raptrix_cim_arrow::{
-    METADATA_KEY_RPF_VERSION, METADATA_KEY_VERSION, RpfHealthGrade, SUPPORTED_RPF_VERSIONS,
-    inspect_rpf_file, rpf_file_metadata,
+    METADATA_KEY_RPF_VERSION, METADATA_KEY_VERSION, RpfHealthGrade, RpfTables,
+    SUPPORTED_RPF_VERSIONS, inspect_rpf_case, inspect_rpf_file, read_rpf_tables, rpf_file_metadata,
 };
+
+#[test]
+fn health_uses_solve_counters_and_requires_canonical_tables() -> anyhow::Result<()> {
+    let path = common::write_snapshot("case_health")?;
+    let health = inspect_rpf_file(&path)?;
+    assert_eq!(health.counts.buses, 1);
+    assert_eq!(health.counts.generators, 1);
+    assert_eq!(health.convergence.solver_iterations, Some(5));
+    assert_eq!(health.convergence.solver_q_limit_infeasible_count, Some(0));
+    assert_eq!(health.convergence.pv_to_pq_switch_count, Some(1));
+    assert_eq!(health.convergence.pv_to_pq_from_generators_solved, Some(1));
+    let mut input = RpfTables::from_read_result(read_rpf_tables(&path)?, rpf_file_metadata(&path)?);
+    assert_eq!(inspect_rpf_case(&input)?, health);
+    let dc = input.tables.remove("dc_converters").unwrap();
+    assert!(inspect_rpf_case(&input).is_err());
+    input.tables.insert("dc_converters".to_owned(), dc);
+    let old_layout = input.tables["generators_solved"].project(&[0, 1, 4, 5, 6])?;
+    input
+        .tables
+        .insert("generators_solved".to_owned(), old_layout);
+    assert!(inspect_rpf_case(&input).is_err());
+    std::fs::remove_file(path)?;
+    Ok(())
+}
 
 fn psse_golden_dir() -> PathBuf {
     std::env::var("RAPTRIX_PSSE_GOLDEN_DIR")
@@ -29,30 +56,27 @@ fn golden_rpf(name: &str) -> Option<PathBuf> {
     path.is_file().then_some(path)
 }
 
-fn skip_unsupported_contract(path: &Path) -> bool {
-    let metadata = rpf_file_metadata(path).unwrap_or_else(|e| {
-        panic!("rpf_file_metadata({}) failed: {e:#}", path.display());
-    });
+// The sibling converter can still hold previous baselines. Its version stamp is
+// inspected only to select optional examples; the product reader must reject them.
+fn current_golden(path: &Path) -> bool {
+    let schema = FileReader::try_new(std::fs::File::open(path).unwrap(), None)
+        .unwrap()
+        .schema();
+    let metadata = schema.metadata();
     let version = metadata
         .get(METADATA_KEY_RPF_VERSION)
         .or_else(|| metadata.get(METADATA_KEY_VERSION));
     if let Some(version) = version
         && !SUPPORTED_RPF_VERSIONS.contains(&version.as_str())
     {
-        eprintln!(
-            "skip {}: contract version {} not supported (re-export as v0.12.3)",
-            path.display(),
-            version
-        );
-        return true;
+        assert!(inspect_rpf_file(path).is_err());
+        eprintln!("{}: rejected unsupported {version}", path.display());
+        return false;
     }
-    false
+    true
 }
 
 fn assert_health_sane(path: &Path, expect_large: bool) {
-    if skip_unsupported_contract(path) {
-        return;
-    }
     let health = inspect_rpf_file(path).unwrap_or_else(|e| {
         panic!("inspect_rpf_file({}) failed: {e:#}", path.display());
     });
@@ -82,19 +106,26 @@ fn assert_health_sane(path: &Path, expect_large: bool) {
 
 #[test]
 fn health_golden_ieee14() {
-    let Some(path) = golden_rpf("ieee14.rpf").or_else(|| {
-        std::fs::read_dir(psse_golden_dir())
-            .ok()?
-            .filter_map(|e| e.ok())
-            .map(|e| e.path())
-            .find(|p| {
-                p.extension().map(|x| x == "rpf").unwrap_or(false)
-                    && p.file_stem()
-                        .and_then(|s| s.to_str())
-                        .map(|s| s.to_ascii_lowercase().contains("ieee14"))
-                        .unwrap_or(false)
-            })
-    }) else {
+    let Some(path) = golden_rpf("ieee14.rpf")
+        .or_else(|| {
+            std::fs::read_dir(psse_golden_dir())
+                .ok()?
+                .filter_map(|e| e.ok())
+                .map(|e| e.path())
+                .find(|p| {
+                    p.extension().map(|x| x == "rpf").unwrap_or(false)
+                        && p.file_stem()
+                            .and_then(|s| s.to_str())
+                            .map(|s| s.to_ascii_lowercase().contains("ieee14"))
+                            .unwrap_or(false)
+                })
+        })
+        .filter(|p| current_golden(p))
+    else {
+        assert!(
+            std::env::var_os("RAPTRIX_PSSE_GOLDEN_DIR").is_none(),
+            "configured golden directory lacks a current IEEE 14 case"
+        );
         eprintln!("skip health_golden_ieee14: no ieee14 RPF under psse golden dir");
         return;
     };
@@ -106,11 +137,14 @@ fn health_golden_ieee14() {
 /// Optional gate against any locally available large converted case.
 ///
 /// Scans the golden directory (or `RAPTRIX_PSSE_GOLDEN_DIR`) for the first
-/// readable `.rpf` with at least 1,000 buses; skips silently when none exist,
-/// so CI without local fixtures stays green.
+/// current `.rpf` with at least 1,000 buses. A configured directory must supply one.
 #[test]
 fn health_golden_large_external() {
     let Ok(entries) = std::fs::read_dir(psse_golden_dir()) else {
+        assert!(
+            std::env::var_os("RAPTRIX_PSSE_GOLDEN_DIR").is_none(),
+            "configured golden directory is unreadable"
+        );
         eprintln!("skip health_golden_large_external: golden dir not present");
         return;
     };
@@ -121,14 +155,20 @@ fn health_golden_large_external() {
         .collect();
     candidates.sort();
     let large = candidates.into_iter().find(|path| {
-        if skip_unsupported_contract(path) {
+        if !current_golden(path) {
             return false;
         }
         inspect_rpf_file(path)
-            .map(|h| h.counts.buses >= 1_000)
-            .unwrap_or(false)
+            .unwrap_or_else(|e| panic!("{}: {e:#}", path.display()))
+            .counts
+            .buses
+            >= 1_000
     });
     let Some(path) = large else {
+        assert!(
+            std::env::var_os("RAPTRIX_PSSE_GOLDEN_DIR").is_none(),
+            "configured golden directory lacks a current large case"
+        );
         eprintln!("skip health_golden_large_external: no large supported RPF present");
         return;
     };

@@ -4,7 +4,68 @@ Raptrix CIM-Arrow — High-performance open CIM profile by Raptrix Power
 
 Copyright (c) 2026 Raptrix Power
 
-## v0.14.6 (writers emit this stamp; readers also accept v0.14.5)
+## Current migration: RPF v0.14.7 and both crates 0.8.0
+
+This is a **breaking pre-freeze exception** to normal schema patch numbering.
+`v0.15.0` is reserved for the external freeze. Upgrade all producers and consumers together.
+Readers accept only `v0.14.7` or `0.14.7`; writers always emit `v0.14.7`.
+Reject conflicting version keys, including on either input to a solver patch.
+
+### Regenerate cases
+
+1. Preserve prior reference files, settings and matching binaries separately for comparison.
+2. Re-emit every older case, including v0.14.6, from the authoritative source with the new converter and default ZSTD compression. **Never restamp a file.** Old aggregates may already include branch ends, and a new header cannot recover the original identities or units.
+3. Reapply authoring data and rerun the solver for solved cases. `enhance` edits current files; it does not upgrade older ones. A planning case with a changed mode label is not a solve.
+4. Validate each result against the [schema contract](docs/schema-contract.md). Compare the logical rows, equipment joins and electrical results to the reference before replacing any goldens.
+
+### Update readers and writers
+
+- Emit 19 required root tables in `all_table_schemas()` order. `dc_converters` follows `dynamics_models` even when empty. Remove `RootWriteOptions.include_dc_converters` and `raptrix.features.dc_converters`. Resolve root tables by name on read.
+- Require one canonical layout per known table. Do not accept old snapshot dialects for `multi_section_lines`, `dc_lines_2w`, `switched_shunt_banks` or `generators_solved`, insert missing nullable columns, alias old fields or coerce wire types.
+- Use `Dictionary(Int32, Utf8)` for `name` on `branches`, `loads`, `transformers_2w`, `transformers_3w` and `switch_detail`. Join dictionary values by decoded text, never by their local indices.
+- Write every timestamp, including nested fields, as `Timestamp(Microsecond, UTC)`. Replace `computational_load_profiles.model_verified_unix` with `model_verified_utc`. Convert source seconds to microseconds exactly once; preserve nulls and subsecond precision. Do not convert duration fields.
+- Set non-null `Dictionary(Int32, Utf8)` `shunt_id` on every `switched_shunts` parent, including those without banks. Use a nonblank source mRID or assign `{bus_id}_shunt_{n}` once at ingestion (`n` starts at 1 per bus in deterministic source order). Preserve the ID through filtering, sorting, all child `switched_shunt_banks` rows and solved rows. Reject blank IDs, collisions, duplicate parents and orphans.
+
+### Keep electrical quantities separate
+
+Store per-unit end admittances only in `branches.g_from`, `b_from`, `g_to` and `b_to`.
+PSS/E `GI/BI/GJ/BJ` are already per unit; do not divide by base MVA or add them to
+`buses.g_shunt` / `b_shunt`. Preserve missing values as null, explicit zero as zero,
+and inactive values for restoration. Apply each energized end once at its own terminal.
+`branches.b_shunt` is total line charging, separate from both ends.
+
+Use `facts_devices` as the sole FACTS input. Remove the branch FACTS fields;
+keep transformer tap controls on transformers and solved device state in `facts_solved`.
+
+### Move sparse data to optional tables
+
+- `facility_memberships` (converter): replace equipment columns with one sparse row per `(equipment_kind, equipment_id)`. Use the plural table name and trimmed nonblank mRID when available. Otherwise use decimal `branch_id` or `line_id`, or `{from_bus_id}:{to_bus_id}:{ckt}` / `{bus_h_id}:{bus_m_id}:{bus_l_id}:{ckt}`. Keep terminal order, trim outer whitespace, preserve case, internal spaces and leading zeros, and reject ambiguous, duplicate or dangling keys. Resolve `is_secured`, `is_bes`, `is_bps` and `is_bptf` independently: section value (including false), then parent, then unknown. Keep null, empty and populated `tags: List<Utf8>` distinct.
+- `contingency_outcomes` (solver): move `risk_score`, `cleared_by_reserves`, `voltage_collapse_flag`, `recovery_possible`, `recovery_time_min` and `greedy_reserve_summary` off `contingencies`. Join by unique `contingency_id`; omit outcomes from planning files.
+- `sal_provenance` (converter): move the ten SAL baseline, upgrade and convergence fields out of `metadata`. Keep `solver_q_limit_infeasible_count` and `pv_to_pq_switch_count` on `metadata`.
+- `model_upgrade_audit` (converter): move upgrade records, including `change_source` and `applied_phase`, out of `topology_changes`. Keep the latter for post-event topology deltas.
+- Use the existing `scenario_context` for `hour_ahead_uncertainty_band`, `commitment_source` and `real_time_discovery` instead of `metadata`.
+
+### Validate the final file
+
+Compute `rpf.rows.*` and optional features from final logical rows, not padded lengths,
+options or inherited metadata. Omit empty sidecars and their flags. Reject positive
+feature claims without data, including RAS, and check grouped dependencies.
+Required empty tables and stub markers are separate from optional features.
+
+For solver re-export, use `apply_rpf_patch` or `apply_rpf_patch_c`. Preserve converter
+tables (including unknown extensions), merge shared `metadata`, and overlay solver
+tables. A fresh actual base solve must replace prior outcomes with new ones or remove
+the table, flag and row count if none were produced. A metadata-only edit, copied
+case mode or seed alone does not establish a new solve.
+
+---
+
+## Historical migration notes
+
+Everything below describes the named releases at the time. Earlier read ranges,
+padding rules, field locations and upgrade commands **do not apply to 0.8.0**.
+
+## v0.14.6 (historical — crate 0.7.7)
 
 Writers emit `v0.14.6`. `SUPPORTED_RPF_VERSIONS` is `v0.14.6`, `0.14.6`, `v0.14.5`, and `0.14.5`. A v0.14.5 file does not need re-export. The reader pads eight trailing `computational_load_profiles` columns as null. v0.14.4 and older stamps stay rejected. `v0.15.0` stays reserved.
 
@@ -35,9 +96,9 @@ The columns carry NERC Project 2026-02 / 2026-03 (`CLO-001`) composition and ver
 
 RPF computational load profiles already support structured voltage and frequency transfer curves, reconnection parameters, and common-mode grouping for N-1/N-2 and cluster-trip screening on live cases. The additive fields in this schema version tighten alignment with emerging NERC CLO modeling data (IT/PE fraction, verification metadata) and regional ride-through envelopes (PJM, ERCOT cooling carve-outs, multi-sag limits). This enables efficient positive-sequence AC contingency screening of initial cluster trips and secondary overvoltage cascades—such as the July 22, 2026 Northern Virginia pattern—without requiring full electromagnetic-transient studies for every operating point.
 
-## v0.14.5 (still readable; writers no longer emit this stamp)
+## v0.14.5 (historical — crate 0.7.6)
 
-Writers of crate 0.7.6 emitted `v0.14.5`. Current readers still accept it and pad the v0.14.6 columns null. Re-emit any older file, including v0.14.4, before reading it with this crate. There is no key alias. `v0.15.0` is reserved for the first supported product freeze.
+Writers of crate 0.7.6 emitted `v0.14.5`. Readers in 0.7.7 accepted it and padded the v0.14.6 columns null. That compatibility ended with 0.8.0.
 
 | Area | What changed |
 | --- | --- |

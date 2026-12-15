@@ -1,6 +1,5 @@
 use std::fs::File;
 use std::io::BufReader;
-use std::path::PathBuf;
 
 use anyhow::{Context, Result};
 use raptrix_cim_rs::models::base::IdentifiedObject;
@@ -11,13 +10,22 @@ use raptrix_cim_rs::rpf_writer::{
 };
 use raptrix_cim_rs::test_utils::get_external_cgmes_path;
 
+fn grid_profiles(model: &str, profiles: &[&str]) -> Result<Vec<String>> {
+    profiles
+        .iter()
+        .map(|profile| {
+            let path =
+                get_external_cgmes_path(model, profile).context("set RAPTRIX_TEST_DATA_ROOT")?;
+            anyhow::ensure!(path.is_file(), "missing {model} profile {profile}");
+            Ok(path.to_string_lossy().into_owned())
+        })
+        .collect()
+}
+
 #[test]
 #[ignore = "requires RAPTRIX_TEST_DATA_ROOT pointing at the CGMES v3.0 data root"]
 fn parse_smallgrid_eq_aclinesegment() -> Result<()> {
-    let Some(path) = get_external_cgmes_path("SmallGrid", "EQ") else {
-        println!("Skipping: RAPTRIX_TEST_DATA_ROOT is not set.");
-        return Ok(());
-    };
+    let path = get_external_cgmes_path("SmallGrid", "EQ").context("set RAPTRIX_TEST_DATA_ROOT")?;
 
     let file = File::open(&path)
         .with_context(|| format!("failed to open external CGMES file at {}", path.display()))?;
@@ -67,19 +75,8 @@ fn parse_smallgrid_eq_aclinesegment() -> Result<()> {
 #[test]
 #[ignore = "requires RAPTRIX_TEST_DATA_ROOT or local CGMES SmallGrid data"]
 fn write_smallgrid_rpf_with_optional_node_breaker_tables() -> Result<()> {
-    let Some(eq_path) = get_external_cgmes_path("SmallGrid", "EQ") else {
-        println!("Skipping: RAPTRIX_TEST_DATA_ROOT is not set.");
-        return Ok(());
-    };
-
-    let tp_path = get_external_cgmes_path("SmallGrid", "TP");
     let output_path = std::env::temp_dir().join("smallgrid_node_breaker_optional.rpf");
-
-    let eq_string = eq_path.to_string_lossy().into_owned();
-    let mut owned_paths = vec![eq_string];
-    if let Some(tp) = tp_path {
-        owned_paths.push(tp.to_string_lossy().into_owned());
-    }
+    let owned_paths = grid_profiles("SmallGrid", &["EQ", "EQBD", "TP"])?;
     let path_refs: Vec<&str> = owned_paths.iter().map(String::as_str).collect();
 
     let summary = write_complete_rpf_with_options(
@@ -114,25 +111,8 @@ fn write_smallgrid_rpf_with_optional_node_breaker_tables() -> Result<()> {
 #[test]
 #[ignore = "requires local FullGrid external dataset"]
 fn write_fullgrid_rpf_with_optional_node_breaker_tables() -> Result<()> {
-    let fullgrid_merged = PathBuf::from(
-        r"C:\tmp\CGMES_ConformityAssessmentScheme_TestConfigurations_v3-0-3\v3.0\FullGrid\FullGrid-Merged",
-    );
-    let eq_path = fullgrid_merged.join("FullGrid_EQ.xml");
-    let tp_path = fullgrid_merged.join("FullGrid_TP.xml");
-
-    if !eq_path.is_file() {
-        println!(
-            "Skipping: FullGrid_EQ.xml not found at {}",
-            eq_path.display()
-        );
-        return Ok(());
-    }
-
     let output_path = std::env::temp_dir().join("fullgrid_node_breaker_optional.rpf");
-    let mut owned_paths = vec![eq_path.to_string_lossy().into_owned()];
-    if tp_path.is_file() {
-        owned_paths.push(tp_path.to_string_lossy().into_owned());
-    }
+    let owned_paths = grid_profiles("FullGrid", &["EQ", "EQBD", "TP"])?;
     let path_refs: Vec<&str> = owned_paths.iter().map(String::as_str).collect();
 
     let summary = write_complete_rpf_with_options(
@@ -170,23 +150,8 @@ fn write_fullgrid_rpf_with_optional_node_breaker_tables() -> Result<()> {
 #[ignore = "requires RAPTRIX_TEST_DATA_ROOT pointing at CGMES v3.0 merge with DL profile"]
 fn test_smallgrid_diagram_roundtrip() -> Result<()> {
     // Verify diagram_objects and diagram_points tables are emitted with correct metadata when enabled.
-    let Some(eq_path) = get_external_cgmes_path("SmallGrid", "EQ") else {
-        println!("Skipping: RAPTRIX_TEST_DATA_ROOT is not set");
-        return Ok(());
-    };
-
-    if !eq_path.exists() {
-        println!("Skipping: SmallGrid EQ file not found");
-        return Ok(());
-    }
-
-    let output_path = std::env::temp_dir().join("smallgrid_v0.7.1_diagram_test.rpf");
-
-    let mut owned_paths = vec![eq_path.to_string_lossy().into_owned()];
-    let tp_path = eq_path.with_file_name("SmallGrid_TP.xml");
-    if tp_path.is_file() {
-        owned_paths.push(tp_path.to_string_lossy().into_owned());
-    }
+    let output_path = std::env::temp_dir().join("smallgrid_diagram_test.rpf");
+    let owned_paths = grid_profiles("SmallGrid", &["EQ", "EQBD", "TP", "DL"])?;
     let path_refs: Vec<&str> = owned_paths.iter().map(String::as_str).collect();
 
     let summary = write_complete_rpf_with_options(
@@ -211,17 +176,10 @@ fn test_smallgrid_diagram_roundtrip() -> Result<()> {
     let tables = read_rpf_tables(&output_path)?;
     let table_names: Vec<&str> = tables.iter().map(|(name, _)| name.as_str()).collect();
 
-    // Verify diagram tables are present when DL profile is available
-    if summary.diagram_object_rows > 0 {
-        assert!(
-            table_names.contains(&"diagram_objects"),
-            "diagram_objects table should exist when emit_diagram_layout is enabled and rows exist"
-        );
-        assert!(
-            table_names.contains(&"diagram_points"),
-            "diagram_points table should exist when emit_diagram_layout is enabled and rows exist"
-        );
-    }
+    assert!(summary.diagram_object_rows > 0);
+    assert!(summary.diagram_point_rows > 0);
+    assert!(table_names.contains(&"diagram_objects"));
+    assert!(table_names.contains(&"diagram_points"));
 
     println!(
         "SmallGrid diagram round-trip: {} diagram objects, {} diagram points",

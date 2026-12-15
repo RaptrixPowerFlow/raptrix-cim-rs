@@ -61,19 +61,11 @@ pub struct ContingencyElementRow {
     pub equipment_id: Option<String>,
 }
 
-/// One `contingencies` row. Stable identity is `contingency_id`.
+/// One `contingencies` definition. Solver outcomes are keyed separately by `contingency_id`.
 #[derive(Debug, Clone, Default)]
 pub struct ContingencyRow {
     pub contingency_id: String,
     pub elements: Vec<ContingencyElementRow>,
-    /// Operational-outcome columns (v0.9.0+). Left `None` for planning/authoring rows; Studio
-    /// never authors these — they are populated by analysis/solver exports only.
-    pub risk_score: Option<f64>,
-    pub cleared_by_reserves: Option<bool>,
-    pub voltage_collapse_flag: Option<bool>,
-    pub recovery_possible: Option<bool>,
-    pub recovery_time_min: Option<f64>,
-    pub greedy_reserve_summary: Option<String>,
     /// v0.14.0 optional NERC-oriented annotation (`P1`…`P7` / `unspecified`). Null = untagged.
     pub tpl_category: Option<String>,
     /// v0.14.0 never-trim marker. Null = infer from protection / study list.
@@ -120,12 +112,6 @@ pub fn build_contingencies_batch(rows: &[ContingencyRow]) -> Result<RecordBatch>
     let mut elements_b =
         ListBuilder::new(StructBuilder::from_fields(element_fields, n)).with_field(elements_field);
 
-    let mut risk_score_b = Float64Builder::with_capacity(n);
-    let mut cleared_by_reserves_b = BooleanBuilder::with_capacity(n);
-    let mut voltage_collapse_flag_b = BooleanBuilder::with_capacity(n);
-    let mut recovery_possible_b = BooleanBuilder::with_capacity(n);
-    let mut recovery_time_min_b = Float64Builder::with_capacity(n);
-    let mut greedy_reserve_summary_b = arrow::array::StringBuilder::new();
     let mut tpl_category_b = StringDictionaryBuilder::<Int32Type>::new();
     let mut reserved_b = BooleanBuilder::with_capacity(n);
 
@@ -227,15 +213,6 @@ pub fn build_contingencies_batch(rows: &[ContingencyRow]) -> Result<RecordBatch>
         }
         elements_b.append(true);
 
-        append_optional_f64(&mut risk_score_b, row.risk_score);
-        append_optional_bool(&mut cleared_by_reserves_b, row.cleared_by_reserves);
-        append_optional_bool(&mut voltage_collapse_flag_b, row.voltage_collapse_flag);
-        append_optional_bool(&mut recovery_possible_b, row.recovery_possible);
-        append_optional_f64(&mut recovery_time_min_b, row.recovery_time_min);
-        match &row.greedy_reserve_summary {
-            Some(v) => greedy_reserve_summary_b.append_value(v),
-            None => greedy_reserve_summary_b.append_null(),
-        }
         if let Some(v) = &row.tpl_category {
             tpl_category_b.append(v).context("append tpl_category")?;
         } else {
@@ -249,12 +226,6 @@ pub fn build_contingencies_batch(rows: &[ContingencyRow]) -> Result<RecordBatch>
         vec![
             Arc::new(contingency_id_b.finish()) as ArrayRef,
             Arc::new(elements_b.finish()) as ArrayRef,
-            Arc::new(risk_score_b.finish()) as ArrayRef,
-            Arc::new(cleared_by_reserves_b.finish()) as ArrayRef,
-            Arc::new(voltage_collapse_flag_b.finish()) as ArrayRef,
-            Arc::new(recovery_possible_b.finish()) as ArrayRef,
-            Arc::new(recovery_time_min_b.finish()) as ArrayRef,
-            Arc::new(greedy_reserve_summary_b.finish()) as ArrayRef,
             Arc::new(tpl_category_b.finish()) as ArrayRef,
             Arc::new(reserved_b.finish()) as ArrayRef,
         ],
@@ -262,23 +233,18 @@ pub fn build_contingencies_batch(rows: &[ContingencyRow]) -> Result<RecordBatch>
     .context("building contingencies batch")
 }
 
-fn dict_value_at(col: &ArrayRef, row: usize) -> Option<String> {
-    if col.is_null(row) {
-        return None;
+pub(crate) fn dict_value_at(col: &ArrayRef, row: usize) -> Option<String> {
+    let dict = col.as_any().downcast_ref::<DictionaryArray<Int32Type>>()?;
+    let values = dict.values().as_any().downcast_ref::<StringArray>()?;
+    let key = dict.key(row)?;
+    values.is_valid(key).then(|| values.value(key).to_owned())
+}
+
+fn check_schema(batch: &RecordBatch) -> Result<()> {
+    if batch.schema().fields() != contingencies_schema().fields() {
+        bail!("contingencies: expected canonical schema");
     }
-    match col.data_type() {
-        DataType::Dictionary(_, _) => {
-            let dict = col.as_any().downcast_ref::<DictionaryArray<Int32Type>>()?;
-            let values = dict.values().as_any().downcast_ref::<StringArray>()?;
-            let key = dict.key(row)?;
-            Some(values.value(key).to_string())
-        }
-        DataType::Utf8 => {
-            let arr = col.as_any().downcast_ref::<StringArray>()?;
-            Some(arr.value(row).to_string())
-        }
-        _ => None,
-    }
+    Ok(())
 }
 
 fn i32_at(col: &ArrayRef, row: usize) -> Option<i32> {
@@ -311,9 +277,9 @@ fn bool_at(col: &ArrayRef, row: usize) -> Option<bool> {
 /// Decode a `contingencies` RecordBatch back into domain rows.
 ///
 /// This is the inverse of [`build_contingencies_batch`] and is used by authoring tools
-/// (e.g. Raptrix Studio) to merge keyed edit patches into an existing table while
-/// preserving analysis/solver-populated outcome columns Studio never authors.
+/// (e.g. Raptrix Studio) to merge keyed edit patches into an existing definition table.
 pub fn read_contingencies_batch(batch: &RecordBatch) -> Result<Vec<ContingencyRow>> {
+    check_schema(batch)?;
     let contingency_id = batch
         .column_by_name("contingency_id")
         .context("contingency_id")?;
@@ -322,31 +288,15 @@ pub fn read_contingencies_batch(batch: &RecordBatch) -> Result<Vec<ContingencyRo
         .as_any()
         .downcast_ref::<arrow::array::ListArray>()
         .context("elements list")?;
-    let risk_score = batch.column_by_name("risk_score").context("risk_score")?;
-    let cleared_by_reserves = batch
-        .column_by_name("cleared_by_reserves")
-        .context("cleared_by_reserves")?;
-    let voltage_collapse_flag = batch
-        .column_by_name("voltage_collapse_flag")
-        .context("voltage_collapse_flag")?;
-    let recovery_possible = batch
-        .column_by_name("recovery_possible")
-        .context("recovery_possible")?;
-    let recovery_time_min = batch
-        .column_by_name("recovery_time_min")
-        .context("recovery_time_min")?;
-    let greedy_reserve_summary = batch
-        .column_by_name("greedy_reserve_summary")
-        .context("greedy_reserve_summary")?;
-    let tpl_category = batch.column_by_name("tpl_category");
-    let reserved = batch.column_by_name("reserved");
+    let tpl_category = batch
+        .column_by_name("tpl_category")
+        .context("tpl_category")?;
+    let reserved = batch.column_by_name("reserved").context("reserved")?;
 
     let mut out = Vec::with_capacity(batch.num_rows());
     for row in 0..batch.num_rows() {
-        if contingency_id.is_null(row) {
-            bail!("contingencies row {row}: contingency_id must not be null");
-        }
-        let cid = dict_value_at(contingency_id, row).unwrap_or_default();
+        let cid = dict_value_at(contingency_id, row)
+            .with_context(|| format!("contingencies row {row}: contingency_id must not be null"))?;
 
         let struct_arr = list.value(row);
         let st = struct_arr
@@ -357,13 +307,13 @@ pub fn read_contingencies_batch(batch: &RecordBatch) -> Result<Vec<ContingencyRo
         let mut elements_out = Vec::with_capacity(st.len());
         for i in 0..st.len() {
             elements_out.push(ContingencyElementRow {
-                element_type: dict_value_at(st.column(0), i).unwrap_or_default(),
+                element_type: dict_value_at(st.column(0), i).context("null element_type")?,
                 branch_id: i32_at(st.column(1), i),
                 bus_id: i32_at(st.column(2), i),
                 gen_id: dict_value_at(st.column(3), i),
                 load_id: dict_value_at(st.column(4), i),
                 amount_mw: f64_at(st.column(5), i),
-                status_change: bool_at(st.column(6), i).unwrap_or(false),
+                status_change: bool_at(st.column(6), i).context("null status_change")?,
                 equipment_kind: dict_value_at(st.column(7), i),
                 equipment_id: dict_value_at(st.column(8), i),
             });
@@ -372,14 +322,8 @@ pub fn read_contingencies_batch(batch: &RecordBatch) -> Result<Vec<ContingencyRo
         out.push(ContingencyRow {
             contingency_id: cid,
             elements: elements_out,
-            risk_score: f64_at(risk_score, row),
-            cleared_by_reserves: bool_at(cleared_by_reserves, row),
-            voltage_collapse_flag: bool_at(voltage_collapse_flag, row),
-            recovery_possible: bool_at(recovery_possible, row),
-            recovery_time_min: f64_at(recovery_time_min, row),
-            greedy_reserve_summary: dict_value_at(greedy_reserve_summary, row),
-            tpl_category: tpl_category.and_then(|col| dict_value_at(col, row)),
-            reserved: reserved.and_then(|col| bool_at(col, row)),
+            tpl_category: dict_value_at(tpl_category, row),
+            reserved: bool_at(reserved, row),
         });
     }
     Ok(out)
@@ -401,14 +345,7 @@ pub fn validate_contingencies_batch(
     batch: &RecordBatch,
     fk: &ContingencyFkContext<'_>,
 ) -> Result<Vec<String>> {
-    let schema = contingencies_schema();
-    if batch.schema().fields().len() != schema.fields().len() {
-        bail!(
-            "contingencies: expected {} columns, got {}",
-            schema.fields().len(),
-            batch.schema().fields().len()
-        );
-    }
+    check_schema(batch)?;
 
     let contingency_id = batch
         .column_by_name("contingency_id")
@@ -419,7 +356,9 @@ pub fn validate_contingencies_batch(
         .downcast_ref::<arrow::array::ListArray>()
         .context("elements list")?;
 
-    let tpl_category = batch.column_by_name("tpl_category");
+    let tpl_category = batch
+        .column_by_name("tpl_category")
+        .context("tpl_category")?;
 
     let mut warnings = Vec::new();
     let mut seen_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
@@ -436,8 +375,7 @@ pub fn validate_contingencies_batch(
         if !seen_ids.insert(cid.clone()) {
             bail!("contingencies row {row}: duplicate contingency_id '{cid}'");
         }
-        if let Some(col) = tpl_category
-            && let Some(token) = dict_value_at(col, row)
+        if let Some(token) = dict_value_at(tpl_category, row)
             && !TPL_CATEGORIES.contains(&token.as_str())
         {
             warnings.push(format!(
@@ -643,24 +581,22 @@ mod tests {
                 status_change: true,
                 ..Default::default()
             }],
-            risk_score: Some(0.42),
-            cleared_by_reserves: Some(true),
-            recovery_time_min: Some(12.5),
-            greedy_reserve_summary: Some("reserve-A".into()),
-            ..Default::default()
+            tpl_category: Some("P1".into()),
+            reserved: Some(false),
         };
-        let batch = build_contingencies_batch(&[row.clone()])?;
+        let batch = build_contingencies_batch(std::slice::from_ref(&row))?;
+        assert_eq!(batch.num_columns(), 4);
         let decoded = read_contingencies_batch(&batch)?;
         assert_eq!(decoded.len(), 1);
         assert_eq!(decoded[0].contingency_id, row.contingency_id);
         assert_eq!(decoded[0].elements.len(), 1);
         assert_eq!(decoded[0].elements[0].branch_id, Some(5));
-        assert_eq!(decoded[0].risk_score, Some(0.42));
-        assert_eq!(decoded[0].cleared_by_reserves, Some(true));
-        assert_eq!(decoded[0].recovery_time_min, Some(12.5));
-        assert_eq!(
-            decoded[0].greedy_reserve_summary.as_deref(),
-            Some("reserve-A")
+        assert_eq!(decoded[0].tpl_category, row.tpl_category);
+        assert_eq!(decoded[0].reserved, row.reserved);
+        let reordered = batch.project(&[0, 1, 3, 2])?;
+        assert!(read_contingencies_batch(&reordered).is_err());
+        assert!(
+            validate_contingencies_batch(&reordered, &ContingencyFkContext::default()).is_err()
         );
         Ok(())
     }
@@ -722,7 +658,6 @@ mod tests {
             }],
             tpl_category: Some("P3".into()),
             reserved: Some(false),
-            ..Default::default()
         };
         let batch = build_contingencies_batch(&[row])?;
         validate_contingencies_batch(&batch, &ContingencyFkContext::default())?;
@@ -753,7 +688,6 @@ mod tests {
             ],
             tpl_category: Some("P7".into()),
             reserved: Some(true),
-            ..Default::default()
         };
         let batch = build_contingencies_batch(&[row])?;
         validate_contingencies_batch(&batch, &ContingencyFkContext::default())?;

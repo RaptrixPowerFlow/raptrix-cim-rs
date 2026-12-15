@@ -22,8 +22,8 @@ except ImportError:  # pragma: no cover - handled by skip branch below
     ipc = None
 
 
-BRANDING = "Raptrix CIM-Arrow / Raptrix Power Interchange v0.11.0 - High-performance open CIM profile (CGMES 3.0+) by Raptrix Power. Copyright (c) 2026 Raptrix Power."
-SCHEMA_VERSION = "v0.11.0"
+BRANDING = "Raptrix CIM-Arrow / Raptrix Power Interchange v0.14.7 - High-performance open CIM profile (CGMES 3.0+) by Raptrix Power. Copyright (c) 2026 Raptrix Power."
+SCHEMA_VERSION = "v0.14.7"
 CANONICAL_TABLE_ORDER = [
     "metadata",
     "buses",
@@ -43,6 +43,7 @@ CANONICAL_TABLE_ORDER = [
     "contingencies",
     "interfaces",
     "dynamics_models",
+    "dc_converters",
 ]
 
 
@@ -359,16 +360,16 @@ def _run_profile_validation(
         tables = _read_rpf_tables(output_path)
         _emit_table_row_report(profile_name, tables, capsys)
 
-        expected_table_count = 18
+        expected_table_count = 19
         assert len(tables) == expected_table_count, (
             f"Expected {expected_table_count} canonical tables, got {len(tables)}"
         )
 
         observed_names = [name for name, _ in tables]
-        assert observed_names[:18] == CANONICAL_TABLE_ORDER, (
+        assert observed_names[:19] == CANONICAL_TABLE_ORDER, (
             f"Unexpected core table order: {observed_names}"
         )
-        for table_idx, (table_name, batch) in enumerate(tables[:18]):
+        for table_idx, (table_name, batch) in enumerate(tables[:19]):
             expected_table_name = CANONICAL_TABLE_ORDER[table_idx]
             assert table_name == expected_table_name, (
                 f"Table order mismatch at index {table_idx}: expected {expected_table_name}, got {table_name}"

@@ -12,11 +12,11 @@ use std::sync::Arc;
 
 use anyhow::{Context, Result, bail};
 use arrow::array::{
-    Array, ArrayRef, DictionaryArray, Int32Array, Int32Builder, RecordBatch, StringArray,
-    StringDictionaryBuilder,
+    Array, ArrayRef, Int32Array, Int32Builder, RecordBatch, StringDictionaryBuilder,
 };
-use arrow::datatypes::{DataType, Int32Type};
+use arrow::datatypes::Int32Type;
 
+use crate::contingencies::dict_value_at;
 use crate::schema::{SEQUENCE_PROVENANCES, TPL_CATEGORIES, contingency_sequences_schema};
 
 /// One sequential N-1-1 pair.
@@ -30,23 +30,11 @@ pub struct ContingencySequenceRow {
     pub provenance: Option<String>,
 }
 
-fn dict_value_at(col: &ArrayRef, row: usize) -> Option<String> {
-    if col.is_null(row) {
-        return None;
+fn check_schema(batch: &RecordBatch) -> Result<()> {
+    if batch.schema().fields() != contingency_sequences_schema().fields() {
+        bail!("contingency_sequences: expected canonical schema");
     }
-    match col.data_type() {
-        DataType::Dictionary(_, _) => {
-            let dict = col.as_any().downcast_ref::<DictionaryArray<Int32Type>>()?;
-            let values = dict.values().as_any().downcast_ref::<StringArray>()?;
-            let key = dict.key(row)?;
-            Some(values.value(key).to_string())
-        }
-        DataType::Utf8 => {
-            let arr = col.as_any().downcast_ref::<StringArray>()?;
-            Some(arr.value(row).to_string())
-        }
-        _ => None,
-    }
+    Ok(())
 }
 
 fn i32_at(col: &ArrayRef, row: usize) -> Option<i32> {
@@ -113,6 +101,7 @@ pub fn build_contingency_sequences_batch(rows: &[ContingencySequenceRow]) -> Res
 pub fn read_contingency_sequences_batch(
     batch: &RecordBatch,
 ) -> Result<Vec<ContingencySequenceRow>> {
+    check_schema(batch)?;
     let sequence_id = batch.column_by_name("sequence_id").context("sequence_id")?;
     let primary = batch
         .column_by_name("primary_contingency_id")
@@ -131,9 +120,11 @@ pub fn read_contingency_sequences_batch(
     let mut out = Vec::with_capacity(batch.num_rows());
     for row in 0..batch.num_rows() {
         out.push(ContingencySequenceRow {
-            sequence_id: dict_value_at(sequence_id, row).unwrap_or_default(),
-            primary_contingency_id: dict_value_at(primary, row).unwrap_or_default(),
-            secondary_contingency_id: dict_value_at(secondary, row).unwrap_or_default(),
+            sequence_id: dict_value_at(sequence_id, row).context("null sequence_id")?,
+            primary_contingency_id: dict_value_at(primary, row)
+                .context("null primary_contingency_id")?,
+            secondary_contingency_id: dict_value_at(secondary, row)
+                .context("null secondary_contingency_id")?,
             intervening_window_min: i32_at(window, row),
             tpl_category: dict_value_at(tpl_category, row),
             provenance: dict_value_at(provenance, row),
@@ -155,14 +146,7 @@ pub fn validate_contingency_sequences_batch(
     batch: &RecordBatch,
     fk: &SequenceFkContext<'_>,
 ) -> Result<Vec<String>> {
-    let schema = contingency_sequences_schema();
-    if batch.schema().fields().len() != schema.fields().len() {
-        bail!(
-            "contingency_sequences: expected {} columns, got {}",
-            schema.fields().len(),
-            batch.schema().fields().len()
-        );
-    }
+    check_schema(batch)?;
 
     let sequence_id = batch.column_by_name("sequence_id").context("sequence_id")?;
     let primary = batch

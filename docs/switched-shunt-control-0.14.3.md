@@ -5,9 +5,9 @@ Copyright (c) 2026 Raptrix Power
 
 # Proposal: switched-shunt control on RPF (shape of a v0.14.3 cut)
 
-**Status: accepted. Locked on crate 0.7.3 / RPF v0.14.3.**
+**Historical proposal, accepted for crate 0.7.3 / RPF v0.14.3.** The [v0.14.7 contract](schema-contract.md#switched_shunts) retains the device modes but supersedes this note's compatibility policy. Parent, bank and solved rows now require the same nonblank `shunt_id`.
 
-This is the contract note for the additive trailing cut on `switched_shunts`. Dual-read of v0.14.2 is mandatory.
+The following design and dual-read requirements describe the v0.14.3 release only.
 
 The goal is **alignment and reproducibility**: a PSS/E RAW and the converter `.rpf` of the same case must carry the same switched-shunt control model, so independent engines and Raptrix see one network, not two. Today they do not, because the mode never leaves the parser.
 
@@ -31,10 +31,10 @@ On `switched_shunts` only:
 
 | Column | Type | Meaning |
 | --- | --- | --- |
-| `shunt_control_mode` | Dictionary\<Int32, Utf8\>, nullable | Per-device bank mode. **Not** `branches.control_mode`. **Not** `tap_control_mode`. |
+| `shunt_control_mode` | Dictionary\<Int32, Utf8\>, nullable | Per-device bank mode, independent of FACTS and tap control. |
 | `regulated_bus_id` | Int32, nullable | RAW `SWREG` / `SWREM` (dense `bus_id`). **null = local.** Do not write `0`. |
 
-Name `shunt_control_mode` is table-scoped on purpose. `branches.control_mode` is FACTS Utf8. `tap_control_mode` is RAW COD Int32. 0.14.2 already warns: do not join those. A third generic `control_mode` on shunts will get joined by accident.
+The name `shunt_control_mode` is table-scoped on purpose. In v0.14.7 FACTS control lives on `facts_devices` and `tap_control_mode` is RAW COD Int32 on transformer tables. Do not join these modes.
 
 `regulated_bus_id` matches `transformers_2w/3w.regulated_bus_id` (CONT). Generators already shipped `controlled_bus_id` for IREG; do not rename that column. Document the table: shunts use `regulated_bus_id`.
 
@@ -55,7 +55,7 @@ Allowed non-null values:
 - Writer (PSS/E): map 0/1/2 as above. **Any other code → null + warning** (`unknown_modsw`, include I and the integer). Do not invent `discrete_reactive` in 0.14.3 unless we are ready to specify Q-band units.
 - Reader: null means “no per-device mode on the wire.” Keep today’s N/B heuristic or treat as unspecified. Do not assume `locked`.
 
-Do not store raw MODSW 0/1/2 as Int32. That paints a 0.14.4 when Q modes arrive.
+Do not store raw MODSW 0/1/2 as Int32. Q-band control was outside this proposal.
 
 ## Who fills what
 

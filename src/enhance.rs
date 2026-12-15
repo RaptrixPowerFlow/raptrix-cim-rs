@@ -2,11 +2,11 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-//! `enhance` — pure-authoring patch of an existing v0.13 / v0.14 `.rpf`.
+//! `enhance` — pure-authoring patch of an existing v0.14.7 `.rpf`.
 //!
 //! Reads an existing `.rpf`, applies a small JSON "enhancement spec" that can
 //! add/replace `computational_load_profiles` rows, optionally
-//! `dynamics_models` rows, and optionally scale/set load MW at buses via
+//! `dynamics_models` rows, overlay `facility_memberships`, and scale/set load MW at buses via
 //! `load_overrides`, then writes a new `.rpf`. This module invents no new
 //! schema: it only calls the locked `raptrix-cim-arrow` contract APIs
 //! (`read_rpf_tables`, `build_computational_load_profiles_batch`,
@@ -55,7 +55,8 @@
 //!   [`ComputationalLoadProfileRow`](crate::arrow_schema::ComputationalLoadProfileRow) by
 //!   name. Omit fields you don't need; `bus_id` **xor** `load_id` must be set per row when
 //!   `computational_load_mode` ends up `true` (enforced by
-//!   `validate_computational_load_profiles_batch`).
+//!   `validate_computational_load_profiles_batch`). `model_verified_utc` is an integer
+//!   count of microseconds since the Unix epoch, not seconds.
 //! - If `computational_load_profiles` is **omitted**, the input's existing table (if any) is
 //!   preserved unchanged.
 //! - If `computational_load_profiles` is **present** (including an empty array), it fully
@@ -78,12 +79,14 @@
 //!   (it does **not** rebuild from loads in that case), so `enhance` also adjusts
 //!   `buses.p_sched` / `q_sched` (and `qd_load_pu` when present) by the load delta at
 //!   each overridden bus.
-//! - `metadata.computational_load_mode` is set to `true` automatically whenever the resolved
-//!   `computational_load_profiles` table is non-empty, unless the spec's top-level
-//!   `computational_load_mode` explicitly overrides it (e.g. to author an unsized/staged
-//!   skeleton without flipping the file into computational-load mode yet).
-//! - Every other table (buses, branches, generators, contingencies, diagram layout,
-//!   node-breaker detail, FACTS, RAS, etc.) is preserved byte-for-byte from the input.
+//! - Replacing profiles sets `metadata.computational_load_mode` to true for a nonempty
+//!   table and clears it otherwise. An explicit mode overrides this; unrelated edits
+//!   preserve the input mode, including false for staged profiles.
+//! - `facility_membership` is an array of sparse overlays, e.g.
+//!   `{"table":"branches","branch_id":12,"is_secured":false,"tags":["east"]}`.
+//!   See [`FacilityMembershipStamp`] for identities. Omitted flags and tags are
+//!   preserved; an empty tag array sets a known empty list.
+//! - Unedited tables, including sidecars, are passed through without changing their rows.
 
 use std::collections::{HashMap, HashSet};
 use std::fs;
@@ -97,7 +100,7 @@ use arrow::array::{
     Array, ArrayRef, BooleanArray, BooleanBuilder, Float64Array, Float64Builder, Int32Array,
     Int32Builder, RecordBatch, StringArray, StringBuilder, StringDictionaryBuilder,
 };
-use arrow::datatypes::{DataType, Int32Type, UInt32Type};
+use arrow::datatypes::{DataType, Int32Type};
 use serde::Deserialize;
 
 use crate::arrow_schema::{
@@ -106,15 +109,16 @@ use crate::arrow_schema::{
     METADATA_KEY_FEATURE_DYNAMICS_STUB, ProtectionSettingsProvenance, ReconnectionParams,
     RideThroughFrequencyBand, RideThroughRequirement, RideThroughVoltageBand, RootWriteOptions,
     SeasonalEnvelopeEntry, TABLE_BRANCHES, TABLE_BUSES, TABLE_BUSES_SOLVED,
-    TABLE_COMPUTATIONAL_LOAD_PROFILES, TABLE_CONTINGENCY_ISLAND_ANALYSIS,
-    TABLE_CONTINGENCY_SEQUENCES, TABLE_DIAGRAM_OBJECTS, TABLE_DYNAMICS_MODELS, TABLE_FACTS_DEVICES,
-    TABLE_FACTS_SOLVED, TABLE_LOADS, TABLE_METADATA, TABLE_MULTI_SECTION_LINES,
-    TABLE_NODE_BREAKER_DETAIL, TABLE_PROTECTION_CONTINGENCIES, TABLE_REMEDIAL_ACTION_SCHEMES,
-    TABLE_TOPOLOGY_CHANGES, TABLE_TRANSFORMERS_2W, TABLE_TRANSFORMERS_3W, VoltageMeasurement,
-    VoltageTransferCurveStage, apply_facility_membership_stamps,
-    build_computational_load_profiles_batch, loads_schema, patch_metadata_computational_load_mode,
-    read_rpf_tables, rpf_file_metadata, validate_computational_load_profiles_batch,
-    write_root_rpf_with_metadata,
+    TABLE_COMPUTATIONAL_LOAD_PROFILES, TABLE_CONNECTIVITY_GROUPS,
+    TABLE_CONTINGENCY_ISLAND_ANALYSIS, TABLE_CONTINGENCY_OUTCOMES, TABLE_CONTINGENCY_SEQUENCES,
+    TABLE_DIAGRAM_OBJECTS, TABLE_DYNAMICS_MODELS, TABLE_FACILITY_MEMBERSHIPS, TABLE_FACTS_DEVICES,
+    TABLE_FACTS_SOLVED, TABLE_FEASIBILITY_CERTIFICATE_BUSES, TABLE_LOADS, TABLE_METADATA,
+    TABLE_MODEL_UPGRADE_AUDIT, TABLE_NODE_BREAKER_DETAIL, TABLE_PROTECTION_CONTINGENCIES,
+    TABLE_Q_LIMITS_SOLVED, TABLE_REMEDIAL_ACTION_SCHEMES, TABLE_SAL_PROVENANCE,
+    TABLE_SCENARIO_CONTEXT, TABLE_TOPOLOGY_CHANGES, VoltageMeasurement, VoltageTransferCurveStage,
+    apply_facility_membership_stamps, build_computational_load_profiles_batch, loads_schema,
+    patch_metadata_computational_load_mode, read_rpf_tables, rpf_file_metadata,
+    validate_computational_load_profiles_batch, write_root_rpf_with_metadata,
 };
 
 /// Human-readable summary returned after a successful `enhance` run.
@@ -172,15 +176,22 @@ pub fn run_enhance(
         )
     })?;
 
-    let mut present_names: HashSet<String> = HashSet::new();
-    let mut table_map: HashMap<&'static str, RecordBatch> = HashMap::new();
-    for (name, batch) in existing_tables {
-        present_names.insert(name.clone());
-        // The table set is bounded and known ahead of time; leaking the (short, deduplicated)
-        // name string for the lifetime of this one-shot CLI process is the same pattern used
-        // by `raptrix-cim-arrow`'s own round-trip tests (see `io.rs`).
-        let key: &'static str = Box::leak(name.into_boxed_str());
-        table_map.insert(key, batch);
+    // Keep names (including extensions) alive without leaking them. When a
+    // table spans multiple IPC batches, combine its rows once in input order.
+    let (names, batches): (Vec<_>, Vec<_>) = existing_tables.into_iter().unzip();
+    let mut chunks: HashMap<&str, Vec<RecordBatch>> = HashMap::new();
+    for (name, batch) in names.iter().zip(batches) {
+        chunks.entry(name).or_default().push(batch);
+    }
+    let mut table_map = HashMap::with_capacity(chunks.len());
+    for (name, mut batches) in chunks {
+        let batch = if batches.len() == 1 {
+            batches.pop().unwrap()
+        } else {
+            arrow::compute::concat_batches(batches[0].schema_ref(), &batches)
+                .with_context(|| format!("failed to combine '{name}' batches"))?
+        };
+        table_map.insert(name, batch);
     }
 
     if !table_map.contains_key(TABLE_METADATA) {
@@ -227,7 +238,6 @@ pub fn run_enhance(
             .context("failed to sum post-override load injections by bus")?;
         load_rows_created = created;
         table_map.insert(TABLE_LOADS, patched_loads);
-        present_names.insert(TABLE_LOADS.to_string());
 
         // Keep buses.p_sched / q_sched consistent with the loads table. Core only
         // rebuilds bus schedules from loads when the bus-table L1 is ~0.
@@ -239,7 +249,6 @@ pub fn run_enhance(
         }
     }
 
-    let had_clp_table = present_names.contains(TABLE_COMPUTATIONAL_LOAD_PROFILES);
     let computational_load_profiles_replaced = clp_spec.is_some();
     if let Some(specs) = clp_spec {
         let rows: Vec<ComputationalLoadProfileRow> =
@@ -249,11 +258,14 @@ pub fn run_enhance(
         table_map.insert(TABLE_COMPUTATIONAL_LOAD_PROFILES, batch);
     }
 
-    let include_computational_load_profiles = computational_load_profiles_replaced || had_clp_table;
     let computational_load_profiles_rows = table_map
         .get(TABLE_COMPUTATIONAL_LOAD_PROFILES)
         .map(RecordBatch::num_rows)
         .unwrap_or(0);
+    let include_computational_load_profiles = computational_load_profiles_rows > 0;
+    if !include_computational_load_profiles {
+        table_map.remove(TABLE_COMPUTATIONAL_LOAD_PROFILES);
+    }
 
     let membership_stamps = membership_spec.unwrap_or_default();
     let facility_membership_stamps_applied = membership_stamps.len();
@@ -262,36 +274,30 @@ pub fn run_enhance(
             .into_iter()
             .map(FacilityMembershipSpec::into_stamp)
             .collect();
-        for table in [
-            TABLE_BRANCHES,
-            TABLE_TRANSFORMERS_2W,
-            TABLE_TRANSFORMERS_3W,
-            TABLE_MULTI_SECTION_LINES,
-        ] {
-            let needed = stamps.iter().any(|s| s.table == table);
-            match table_map.remove(table) {
-                Some(batch) => {
-                    let patched = apply_facility_membership_stamps(table, &batch, &stamps)
-                        .with_context(|| {
-                            format!("failed to apply facility_membership to {table}")
-                        })?;
-                    table_map.insert(table, patched);
-                    present_names.insert(table.to_string());
-                }
-                None if needed => {
-                    bail!(
-                        "facility_membership references table '{table}' but the input .rpf has no such table"
-                    );
-                }
-                None => {}
-            }
-        }
+        let tables = table_map
+            .iter()
+            .map(|(&name, batch)| (name, batch))
+            .collect();
+        let memberships = apply_facility_membership_stamps(&tables, &stamps)
+            .context("failed to apply facility_membership overlays")?;
+        table_map.insert(TABLE_FACILITY_MEMBERSHIPS, memberships);
     }
 
+    let metadata_batch = table_map
+        .remove(TABLE_METADATA)
+        .context("internal error: 'metadata' table missing during enhancement")?;
     let resolved_mode = match explicit_mode {
         Some(explicit) => Some(explicit),
-        None if computational_load_profiles_rows > 0 => Some(true),
-        None => None,
+        None if computational_load_profiles_replaced => {
+            include_computational_load_profiles.then_some(true)
+        }
+        None => {
+            let mode = metadata_batch
+                .column_by_name("computational_load_mode")
+                .and_then(|a| a.as_any().downcast_ref::<BooleanArray>())
+                .context("missing or invalid metadata.computational_load_mode")?;
+            mode.iter().next().flatten()
+        }
     };
 
     if include_computational_load_profiles {
@@ -307,9 +313,6 @@ pub fn run_enhance(
         );
     }
 
-    let metadata_batch = table_map
-        .remove(TABLE_METADATA)
-        .context("internal error: 'metadata' table missing during enhancement")?;
     let patched_metadata = patch_metadata_computational_load_mode(&metadata_batch, resolved_mode)
         .context("failed to patch metadata.computational_load_mode")?;
     table_map.insert(TABLE_METADATA, patched_metadata);
@@ -322,8 +325,8 @@ pub fn run_enhance(
     };
 
     let options = RootWriteOptions {
-        include_node_breaker_detail: present_names.contains(TABLE_NODE_BREAKER_DETAIL),
-        include_diagram_layout: present_names.contains(TABLE_DIAGRAM_OBJECTS),
+        include_node_breaker_detail: table_map.contains_key(TABLE_NODE_BREAKER_DETAIL),
+        include_diagram_layout: table_map.contains_key(TABLE_DIAGRAM_OBJECTS),
         contingencies_are_stub: flag_true(METADATA_KEY_FEATURE_CONTINGENCIES_STUB),
         // A freshly authored dynamics_models table is no longer stub-derived.
         dynamics_are_stub: if dynamics_models_replaced {
@@ -331,35 +334,26 @@ pub fn run_enhance(
         } else {
             flag_true(METADATA_KEY_FEATURE_DYNAMICS_STUB)
         },
-        include_solved_state: present_names.contains(TABLE_BUSES_SOLVED),
-        include_facts_devices: present_names.contains(TABLE_FACTS_DEVICES),
-        include_facts_solved: present_names.contains(TABLE_FACTS_SOLVED),
+        include_solved_state: table_map.contains_key(TABLE_BUSES_SOLVED),
+        include_facts_devices: table_map.contains_key(TABLE_FACTS_DEVICES),
+        include_facts_solved: table_map.contains_key(TABLE_FACTS_SOLVED),
         include_computational_load_profiles,
-        include_protection_contingencies: present_names.contains(TABLE_PROTECTION_CONTINGENCIES),
-        include_topology_changes: present_names.contains(TABLE_TOPOLOGY_CHANGES),
-        include_remedial_action_schemes: present_names.contains(TABLE_REMEDIAL_ACTION_SCHEMES),
-        include_contingency_island_analysis: present_names
-            .contains(TABLE_CONTINGENCY_ISLAND_ANALYSIS),
-        include_contingency_sequences: present_names.contains(TABLE_CONTINGENCY_SEQUENCES),
-        include_dc_converters: true,
+        include_protection_contingencies: table_map.contains_key(TABLE_PROTECTION_CONTINGENCIES),
+        include_topology_changes: table_map.contains_key(TABLE_TOPOLOGY_CHANGES),
+        include_remedial_action_schemes: table_map.contains_key(TABLE_REMEDIAL_ACTION_SCHEMES),
+        include_contingency_island_analysis: table_map
+            .contains_key(TABLE_CONTINGENCY_ISLAND_ANALYSIS),
+        include_contingency_sequences: table_map.contains_key(TABLE_CONTINGENCY_SEQUENCES),
+        include_facility_memberships: table_map.contains_key(TABLE_FACILITY_MEMBERSHIPS),
+        include_contingency_outcomes: table_map.contains_key(TABLE_CONTINGENCY_OUTCOMES),
+        include_sal_provenance: table_map.contains_key(TABLE_SAL_PROVENANCE),
+        include_model_upgrade_audit: table_map.contains_key(TABLE_MODEL_UPGRADE_AUDIT),
+        include_q_limits_solved: table_map.contains_key(TABLE_Q_LIMITS_SOLVED),
+        include_feasibility_certificate_buses: table_map
+            .contains_key(TABLE_FEASIBILITY_CERTIFICATE_BUSES),
+        include_connectivity_groups: table_map.contains_key(TABLE_CONNECTIVITY_GROUPS),
+        include_scenario_context: table_map.contains_key(TABLE_SCENARIO_CONTEXT),
     };
-
-    // Carry over all other root-level file metadata (case fingerprint, topology diagnostics,
-    // case_mode, solved-state provenance, custom keys, etc). Row-count keys are recomputed by
-    // `write_root_rpf_with_metadata` from the actual table batches, so stale counts from the
-    // input file must not be passed through.
-    let mut additional_root_metadata: HashMap<String, String> = HashMap::new();
-    for (key, value) in &root_metadata {
-        if key.starts_with("rpf.rows.") {
-            continue;
-        }
-        // The output is a current-schema file. Keep the input's case metadata,
-        // but do not preserve an older raptrix.version / branding stamp.
-        if key == "raptrix.version" || key == "rpf_version" || key == "raptrix.branding" {
-            continue;
-        }
-        additional_root_metadata.insert(key.clone(), value.clone());
-    }
 
     if let Some(parent) = output_path.parent()
         && !parent.as_os_str().is_empty()
@@ -368,11 +362,18 @@ pub fn run_enhance(
             .with_context(|| format!("failed to create output directory {}", parent.display()))?;
     }
 
-    write_root_rpf_with_metadata(output_path, &table_map, &options, &additional_root_metadata)
+    // The shared writer regenerates versions, counts, known flags and stub markers
+    // and validates the final file. Preserve unrelated metadata, including extensions.
+    write_root_rpf_with_metadata(output_path, &table_map, &options, &root_metadata)
         .with_context(|| format!("failed to write enhanced .rpf to {}", output_path.display()))?;
 
+    // Empty optional groups are omitted by the writer.
+    let tables_written = rpf_file_metadata(output_path)?
+        .keys()
+        .filter(|key| key.starts_with("rpf.rows."))
+        .count();
     Ok(EnhanceSummary {
-        tables_written: table_map.len(),
+        tables_written,
         dynamics_models_replaced,
         dynamics_models_rows,
         computational_load_profiles_replaced,
@@ -434,6 +435,8 @@ struct FacilityMembershipSpec {
     is_bps: Option<bool>,
     #[serde(default)]
     is_bptf: Option<bool>,
+    #[serde(default)]
+    tags: Option<Vec<String>>,
 }
 
 impl FacilityMembershipSpec {
@@ -453,6 +456,7 @@ impl FacilityMembershipSpec {
             is_bes: self.is_bes,
             is_bps: self.is_bps,
             is_bptf: self.is_bptf,
+            tags: self.tags,
         }
     }
 }
@@ -555,7 +559,7 @@ struct ComputationalLoadProfileSpec {
     #[serde(default)]
     envelope_preset: Option<String>,
     #[serde(default)]
-    model_verified_unix: Option<i64>,
+    model_verified_utc: Option<i64>,
     #[serde(default)]
     qualified_change_pending: Option<bool>,
 }
@@ -1078,7 +1082,7 @@ fn build_loads_batch_from_rows(rows: &[LoadRowState]) -> Result<RecordBatch> {
     let mut q_i_pu_b = Float64Builder::with_capacity(n);
     let mut p_y_pu_b = Float64Builder::with_capacity(n);
     let mut q_y_pu_b = Float64Builder::with_capacity(n);
-    let mut name_b = StringDictionaryBuilder::<UInt32Type>::new();
+    let mut name_b = StringDictionaryBuilder::<Int32Type>::new();
     let mut mrid_b = StringBuilder::with_capacity(n, n * 8);
 
     for row in rows {
@@ -1323,7 +1327,7 @@ fn clp_spec_to_row(spec: ComputationalLoadProfileSpec) -> ComputationalLoadProfi
         multi_sag_count: spec.multi_sag_count,
         multi_sag_window_s: spec.multi_sag_window_s,
         envelope_preset: spec.envelope_preset,
-        model_verified_unix: spec.model_verified_unix,
+        model_verified_utc: spec.model_verified_utc,
         qualified_change_pending: spec.qualified_change_pending,
     }
 }
@@ -1378,14 +1382,14 @@ mod tests {
         ))
     }
 
-    /// Every non-nullable scalar type used by `metadata_schema()` gets a structurally valid
-    /// placeholder value; nullable columns are left null.
+    /// Structurally valid placeholders for the required scalar fields of test rows.
     fn default_scalar_array(data_type: &DataType, len: usize) -> Result<ArrayRef> {
         use arrow::array::{BooleanArray, Float64Array, StringArray, TimestampMicrosecondArray};
         use arrow::datatypes::TimeUnit;
 
         Ok(match data_type {
             DataType::Boolean => Arc::new(BooleanArray::from(vec![false; len])),
+            DataType::Int32 => Arc::new(Int32Array::from(vec![42; len])),
             DataType::Float64 => Arc::new(Float64Array::from(vec![0.0f64; len])),
             DataType::Utf8 => Arc::new(StringArray::from(vec!["test"; len])),
             DataType::Timestamp(TimeUnit::Microsecond, tz) => {
@@ -1405,34 +1409,137 @@ mod tests {
         })
     }
 
-    /// Real `.rpf` files always carry exactly one `metadata` row (the file-level record); a
-    /// zero-row `metadata` table (fine for every other table in these tests) can never have its
-    /// `computational_load_mode` patched. Build a structurally valid single row instead of
-    /// hand-populating all 40+ metadata columns: nullable fields stay null, non-nullable
-    /// (all scalar) fields get a placeholder value.
-    fn one_row_null_metadata_batch() -> Result<RecordBatch> {
-        let schema = Arc::new(metadata_schema());
+    fn one_row(schema: arrow::datatypes::Schema) -> Result<RecordBatch> {
+        let schema = Arc::new(schema);
         let columns: Vec<ArrayRef> = schema
             .fields()
             .iter()
-            .map(|field| {
-                if field.is_nullable() {
-                    Ok(new_null_array(field.data_type(), 1))
-                } else {
-                    default_scalar_array(field.data_type(), 1)
+            .map(|field| match field.name().as_str() {
+                "case_mode" => {
+                    let modes: ArrayRef = Arc::new(StringArray::from(vec!["flat_start_planning"]));
+                    Ok(arrow::compute::cast(&modes, field.data_type())?)
                 }
+                "is_planning_case" => Ok(Arc::new(BooleanArray::from(vec![true])) as ArrayRef),
+                "raptrix_version" => {
+                    Ok(
+                        Arc::new(StringArray::from(vec![crate::arrow_schema::RPF_VERSION]))
+                            as ArrayRef,
+                    )
+                }
+                "baseline_source_case_id" => {
+                    Ok(Arc::new(StringArray::from(vec!["base"])) as ArrayRef)
+                }
+                _ if field.is_nullable() => Ok(new_null_array(field.data_type(), 1)),
+                _ => default_scalar_array(field.data_type(), 1),
             })
             .collect::<Result<_>>()?;
-        RecordBatch::try_new(schema, columns).context("building minimal metadata batch")
+        RecordBatch::try_new(schema, columns).context("building synthetic test batch")
     }
 
-    fn write_minimal_base_rpf(path: &Path) -> Result<()> {
-        let mut table_batches: HashMap<&'static str, RecordBatch> = all_table_schemas()
+    fn base_tables() -> Result<HashMap<&'static str, RecordBatch>> {
+        let mut tables: HashMap<_, _> = all_table_schemas()
             .into_iter()
             .map(|(name, schema)| (name, RecordBatch::new_empty(Arc::new(schema))))
             .collect();
-        table_batches.insert(TABLE_METADATA, one_row_null_metadata_batch()?);
-        write_root_rpf(path, &table_batches, &RootWriteOptions::default())?;
+        tables.insert(TABLE_METADATA, one_row(metadata_schema())?);
+        Ok(tables)
+    }
+
+    fn write_minimal_base_rpf(path: &Path) -> Result<()> {
+        write_root_rpf(path, &base_tables()?, &RootWriteOptions::default())
+    }
+
+    #[test]
+    fn enhance_keeps_core_rows_and_passes_through_sidecars_and_extensions() -> Result<()> {
+        use crate::arrow_schema::{
+            METADATA_KEY_FEATURE_FACILITY_MEMBERSHIPS, TABLE_CONTINGENCIES, branches_schema,
+            sal_provenance_schema, scenario_context_schema,
+        };
+        let base = unique_temp_path("base_memberships");
+        let stamped = unique_temp_path("stamped");
+        let out = unique_temp_path("out_memberships");
+        let spec = unique_temp_path("spec_memberships").with_extension("json");
+        let mut tables = base_tables()?;
+        tables.insert(TABLE_BRANCHES, one_row(branches_schema())?);
+        tables.insert(TABLE_SAL_PROVENANCE, one_row(sal_provenance_schema())?);
+        tables.insert(TABLE_SCENARIO_CONTEXT, one_row(scenario_context_schema())?);
+        tables.insert(
+            "test_extension",
+            RecordBatch::try_from_iter([(
+                "value",
+                Arc::new(Int32Array::from(vec![7, 8])) as ArrayRef,
+            )])?,
+        );
+        write_root_rpf_with_metadata(
+            &base,
+            &tables,
+            &RootWriteOptions {
+                include_sal_provenance: true,
+                include_scenario_context: true,
+                ..Default::default()
+            },
+            &HashMap::from([("test.note".into(), "preserved".into())]),
+        )?;
+        fs::write(
+            &spec,
+            r#"{"facility_membership":[{"branch_id":42,"is_bes":false,"tags":["east"]}],"computational_load_mode":false}"#,
+        )?;
+        assert_eq!(
+            run_enhance(&base, &spec, &stamped)?.facility_membership_stamps_applied,
+            1
+        );
+        fs::write(
+            &spec,
+            r#"{"facility_membership":[{"branch_id":42,"is_bps":true}]}"#,
+        )?;
+        let summary = run_enhance(&stamped, &spec, &out)?;
+        assert_eq!(summary.computational_load_mode, Some(false));
+        let result: HashMap<_, _> = read_rpf_tables(&out)?.into_iter().collect();
+        assert_eq!(summary.tables_written, result.len());
+        for table in [
+            TABLE_BRANCHES,
+            TABLE_SAL_PROVENANCE,
+            TABLE_SCENARIO_CONTEXT,
+            "test_extension",
+        ] {
+            assert_eq!(result[table].columns(), tables[table].columns(), "{table}");
+        }
+        assert!(result[TABLE_BRANCHES].column_by_name("is_bes").is_none());
+        assert!(
+            result[TABLE_CONTINGENCIES]
+                .column_by_name("risk_score")
+                .is_none()
+        );
+        assert!(!result.contains_key(TABLE_CONTINGENCY_OUTCOMES));
+        let memberships = &result[TABLE_FACILITY_MEMBERSHIPS];
+        assert_eq!(memberships.num_rows(), 1);
+        for (flag, expected) in [("is_bes", false), ("is_bps", true)] {
+            let col = memberships
+                .column_by_name(flag)
+                .unwrap()
+                .as_any()
+                .downcast_ref::<BooleanArray>()
+                .unwrap();
+            assert_eq!(col.iter().next(), Some(Some(expected)));
+        }
+        let tags = memberships
+            .column_by_name("tags")
+            .unwrap()
+            .as_any()
+            .downcast_ref::<arrow::array::ListArray>()
+            .unwrap();
+        assert_eq!(
+            tags.value(0)
+                .as_any()
+                .downcast_ref::<StringArray>()
+                .unwrap()
+                .value(0),
+            "east"
+        );
+        let meta = rpf_file_metadata(&out)?;
+        assert_eq!(meta["test.note"], "preserved");
+        assert_eq!(meta[METADATA_KEY_FEATURE_FACILITY_MEMBERSHIPS], "true");
+        assert_eq!(meta["rpf.rows.facility_memberships"], "1");
         Ok(())
     }
 
@@ -1472,15 +1579,25 @@ mod tests {
             .get(TABLE_COMPUTATIONAL_LOAD_PROFILES)
             .expect("clp present");
         assert_eq!(clp.num_rows(), 1);
+        assert!(clp.column_by_name("model_verified_utc").unwrap().is_null(0));
+
+        let cleared = unique_temp_path("cleared");
+        fs::write(&spec_path, r#"{"computational_load_profiles":[]}"#)?;
+        let summary = run_enhance(&out, &spec_path, &cleared)?;
+        assert!(!summary.computational_load_profiles_included);
+        assert_eq!(summary.computational_load_mode, None);
+        let meta = rpf_file_metadata(&cleared)?;
+        assert!(!meta.contains_key("raptrix.features.computational_load_profiles"));
+        assert!(!meta.contains_key("rpf.rows.computational_load_profiles"));
         Ok(())
     }
 
     #[test]
-    fn enhance_accepts_v0146_screening_fields() -> Result<()> {
-        let base = unique_temp_path("base_v0146");
-        let out = unique_temp_path("out_v0146");
+    fn enhance_preserves_microseconds_and_screening_fields() -> Result<()> {
+        let base = unique_temp_path("base_screening");
+        let out = unique_temp_path("out_screening");
         write_minimal_base_rpf(&base)?;
-        let spec_path = unique_temp_path("spec_v0146").with_extension("json");
+        let spec_path = unique_temp_path("spec_screening").with_extension("json");
         fs::write(
             &spec_path,
             r#"{
@@ -1493,7 +1610,7 @@ mod tests {
                         "multi_sag_count": 2,
                         "multi_sag_window_s": 10.0,
                         "envelope_preset": "ercot_nogrr_282_2026",
-                        "model_verified_unix": 1793491200,
+                        "model_verified_utc": 1793491200123456,
                         "qualified_change_pending": false
                     }
                 ]
@@ -1511,6 +1628,14 @@ mod tests {
             .downcast_ref::<arrow::array::StringArray>()
             .expect("envelope_preset");
         assert_eq!(preset.value(0), "ercot_nogrr_282_2026");
+        let verified = clp
+            .column_by_name("model_verified_utc")
+            .unwrap()
+            .as_any()
+            .downcast_ref::<arrow::array::TimestampMicrosecondArray>()
+            .unwrap();
+        assert_eq!(verified.timezone(), Some("UTC"));
+        assert_eq!(verified.value(0), 1_793_491_200_123_456);
         Ok(())
     }
 
@@ -1584,15 +1709,11 @@ mod tests {
     }
 
     fn write_base_rpf_with_one_load(path: &Path, bus_id: i32, p_pu: f64, q_pu: f64) -> Result<()> {
-        let mut table_batches: HashMap<&'static str, RecordBatch> = all_table_schemas()
-            .into_iter()
-            .map(|(name, schema)| (name, RecordBatch::new_empty(Arc::new(schema))))
-            .collect();
-        table_batches.insert(TABLE_METADATA, one_row_null_metadata_batch()?);
+        let mut table_batches = base_tables()?;
 
         let mut id_b = StringDictionaryBuilder::<Int32Type>::new();
         id_b.append("1")?;
-        let mut name_b = StringDictionaryBuilder::<UInt32Type>::new();
+        let mut name_b = StringDictionaryBuilder::<Int32Type>::new();
         name_b.append_null();
         let loads_batch = RecordBatch::try_new(
             Arc::new(loads_schema()),

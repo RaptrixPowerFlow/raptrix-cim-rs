@@ -2,8 +2,8 @@
 
 All notable changes to this project are documented in this file.
 
-The format is based on Keep a Changelog,
-and this project follows Semantic Versioning for schema and converter release communication.
+The format is based on Keep a Changelog. Crate and schema versions are independent.
+Compatibility statements apply only to the release in which they appear.
 
 Raptrix CIM-Arrow — High-performance open CIM profile by Raptrix Power
 
@@ -11,6 +11,17 @@ Copyright (c) 2026 Raptrix Power
 
 ## Unreleased
 
+### Converter release: Crate version 0.8.0 (raptrix-cim-arrow) / 0.8.0 (raptrix-cim-rs) | Arrow schema v0.14.7
+
+**Breaking pre-freeze exception.** Writers emit `v0.14.7`. Readers accept only `v0.14.7` or `0.14.7`.
+Re-emit older cases from authoritative inputs; do not restamp them. `v0.15.0` remains reserved for the external freeze.
+See [migration instructions](MIGRATION.md) for the new joins and wire types.
+
+- Require `dc_converters` as root table 19, even with zero terminals. Remove its writer option and feature flag. Reject alternative snapshot layouts.
+- Use `Dictionary(Int32, Utf8)` for equipment name dictionaries and non-null switched-shunt parent and bank IDs. Standardize timestamps on UTC microseconds, including `computational_load_profiles.model_verified_utc` in place of `model_verified_unix`.
+- Keep per-unit end admittances on branches only, separate from bus shunts and total line charging. Use `facts_devices` as the sole FACTS input.
+- Move facility flags and optional tags to `facility_memberships`, solver results for contingencies to `contingency_outcomes`, SAL lineage to `sal_provenance`, and upgrade records to `model_upgrade_audit`. Move advisory fields to `scenario_context`.
+- Derive optional features from logical rows. Preserve converter sidecars on solve patches and clear obsolete contingency outcomes on a fresh base solve. Include populated `connectivity_groups` with node-breaker detail.
 - Remove the Rust `parquet` crate and the ignored SmallGrid dump `smallgrid_branches.parquet`. `.rpf` stays Arrow IPC via Rust `arrow` **59.3.0**. PyArrow stays **25.0.1** in `raptrix-core`. arrow-rs 60 and PyArrow 26 are not adopted: their new surface is Parquet, and an official PyArrow wheel still compiles Parquet into `arrow.dll`.
 
 ## Converter 0.7.7 — RPF v0.14.6 computational-load screening fields (2026-11-11)

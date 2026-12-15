@@ -8,7 +8,7 @@
 //! 1. Flat-start planning cases emit correct metadata (case_mode, solved_state_presence).
 //! 2. Planning fields that are NaN/Inf/non-positive are rejected at export time.
 //! 3. Contradictory case_mode / solved_state_presence combinations are rejected.
-//! 4. Solver provenance must be present iff case_mode = SolvedSnapshot.
+//! 4. Solver provenance cannot turn a CIM planning export into a solved snapshot.
 
 use std::fs;
 use std::path::PathBuf;
@@ -245,6 +245,31 @@ fn solved_snapshot_without_solver_provenance_is_rejected() {
 
     let _ = fs::remove_file(&xml_path);
     let _ = fs::remove_file(&out);
+}
+
+#[test]
+fn solver_provenance_without_solved_rows_is_rejected() {
+    let options = WriteOptions {
+        case_mode: CaseMode::SolvedSnapshot,
+        solver_provenance: Some(SolverProvenance {
+            solver_version: Some("synthetic".to_string()),
+            solver_iterations: Some(3),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let out = unique_temp_rpf_path("no_solved_rows");
+    let err = write_complete_rpf_with_options(
+        &[concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/data/fixtures/detail_eq_with_breaker.xml"
+        )],
+        out.to_str().unwrap(),
+        &options,
+    )
+    .expect_err("CIM conversion does not have actual solved rows");
+    assert!(err.to_string().contains("solved_snapshot"));
+    assert!(!out.exists());
 }
 
 #[test]

@@ -7,450 +7,315 @@ Copyright (c) 2026 Raptrix Power
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-//! Solved-snapshot dialect read tests for the v0.14.5 contract.
-//!
-//! Current PowerFlow solved-snapshot exports differ from the canonical writer
-//! layout in documented, read-tolerated ways:
-//!
-//! - root tables are ordered differently (extension tables trail the
-//!   solved-state tables) — readers match root columns by name;
-//! - nested list items carry different field names / nullability;
-//! - the `metadata` table may omit trailing baseline provenance columns
-//!   (null-padded on read);
-//! - `multi_section_lines`, `dc_lines_2w`, and `switched_shunt_banks` use the
-//!   solved-snapshot dialect layouts;
-//! - optional `q_limits_solved` and `feasibility_certificate_buses` tables are
-//!   appended.
-//!
-//! The fixture built here is fully synthetic (no real network data).
-//! The file stamp is v0.14.5. Any other stamp is rejected.
+//! Root order is flexible on read. No solved-snapshot variant is a canonical table.
+
+mod common;
 
 use std::collections::HashMap;
 use std::fs::File;
+use std::path::Path;
 use std::sync::Arc;
 
 use anyhow::{Context, Result};
-use arrow::array::{Array, ArrayRef, Int32Array, StructArray, new_null_array};
-use arrow::compute::concat;
+use arrow::array::{
+    Array, ArrayRef, Float64Array, ListArray, RecordBatch, StructArray, TimestampMicrosecondArray,
+    new_null_array,
+};
 use arrow::datatypes::{DataType, Field, Fields, Schema};
-use arrow::ipc::writer::FileWriter;
-use arrow::record_batch::RecordBatch;
-
+use arrow::ipc::{reader::FileReader, writer::FileWriter};
 use raptrix_cim_arrow::{
-    BRANDING, METADATA_KEY_BRANDING, METADATA_KEY_RPF_VERSION, METADATA_KEY_VERSION,
-    buses_solved_schema, dc_lines_2w_snapshot_dialect_schema, feasibility_certificate_buses_schema,
-    generators_solved_snapshot_dialect_schema, metadata_schema,
-    multi_section_lines_snapshot_dialect_schema, q_limits_solved_schema, read_rpf_tables,
-    row_count_metadata_key, schema_metadata, switched_shunt_banks_snapshot_dialect_schema,
-    switched_shunts_solved_schema, table_schema,
+    METADATA_KEY_FEATURE_FEASIBILITY_CERTIFICATE, METADATA_KEY_RPF_VERSION, METADATA_KEY_VERSION,
+    RPF_VERSION, inspect_rpf_file, read_rpf_tables, row_count_metadata_key, rpf_file_metadata,
+    table_schema,
 };
 
-/// Rewrites a canonical field the way current solved-snapshot exporters emit it:
-/// everything nullable, list items named `item` with nullable contents.
-fn snapshotize_field(field: &Field) -> Field {
-    let data_type = snapshotize_type(field.data_type());
-    Field::new(field.name(), data_type, true)
+fn root_batch(path: &Path) -> Result<RecordBatch> {
+    let mut reader = FileReader::try_new(File::open(path)?, None)?;
+    Ok(reader.next().context("root batch")??)
 }
 
-fn snapshotize_type(data_type: &DataType) -> DataType {
-    match data_type {
-        DataType::List(item) => DataType::List(Arc::new(Field::new(
-            "item",
-            snapshotize_type(item.data_type()),
-            true,
-        ))),
-        DataType::Struct(fields) => DataType::Struct(
-            fields
-                .iter()
-                .map(|field| Arc::new(snapshotize_field(field)))
-                .collect(),
-        ),
-        other => other.clone(),
-    }
-}
-
-fn snapshotize_schema(schema: &Schema) -> Vec<Field> {
-    schema
-        .fields()
-        .iter()
-        .map(|f| snapshotize_field(f))
-        .collect()
-}
-
-/// Builds an all-null struct column of `pad_len` rows for the given fields.
-fn null_struct(fields: Vec<Field>, pad_len: usize) -> (Field, ArrayRef, Fields) {
-    let arrow_fields: Fields = fields.into_iter().map(Arc::new).collect();
-    let children: Vec<ArrayRef> = arrow_fields
-        .iter()
-        .map(|field| new_null_array(field.data_type(), pad_len))
-        .collect();
-    let array = Arc::new(StructArray::new(arrow_fields.clone(), children, None)) as ArrayRef;
-    (
-        Field::new("placeholder", DataType::Struct(arrow_fields.clone()), true),
-        array,
-        arrow_fields,
-    )
-}
-
-struct FixtureTable {
-    name: &'static str,
-    fields: Vec<Field>,
-    /// Real (non-pad) row count recorded in `rpf.rows.*`.
-    rows: usize,
-    /// Optional overrides: (column index, values for the real rows).
-    overrides: Vec<(usize, ArrayRef)>,
-}
-
-fn write_synthetic_solved_snapshot(path: &std::path::Path, version: &str) -> Result<()> {
-    let pad_len = 6usize;
-
-    let canonical = |name: &str| -> Vec<Field> {
-        snapshotize_schema(&table_schema(name).unwrap_or_else(|| panic!("schema for {name}")))
-    };
-    // Snapshot exports may omit trailing baseline provenance (fields after computational_load_mode).
-    let metadata_through_cl_mode: Vec<Field> = {
-        let full = snapshotize_schema(&metadata_schema());
-        let end = full
-            .iter()
-            .position(|f| f.name() == "computational_load_mode")
-            .map(|i| i + 1)
-            .unwrap_or(full.len());
-        full.into_iter().take(end).collect()
-    };
-    let solved_prefix = |schema: &Schema, count: usize| -> Vec<Field> {
-        snapshotize_schema(schema).into_iter().take(count).collect()
-    };
-
-    // Root order used by current solved-snapshot exporters: 15 legacy tables,
-    // solved-state tables, then extension tables.
-    let tables = vec![
-        FixtureTable {
-            name: "metadata",
-            fields: metadata_through_cl_mode,
-            rows: 1,
-            overrides: vec![],
-        },
-        FixtureTable {
-            name: "buses",
-            fields: canonical("buses"),
-            rows: 3,
-            overrides: vec![(
-                0,
-                Arc::new(Int32Array::from(vec![Some(1), Some(2), Some(3)])) as ArrayRef,
-            )],
-        },
-        FixtureTable {
-            name: "branches",
-            fields: canonical("branches"),
-            rows: 2,
-            overrides: vec![(
-                0,
-                Arc::new(Int32Array::from(vec![Some(10), Some(11)])) as ArrayRef,
-            )],
-        },
-        FixtureTable {
-            name: "generators",
-            fields: canonical("generators"),
-            rows: 0,
-            overrides: vec![],
-        },
-        FixtureTable {
-            name: "loads",
-            fields: canonical("loads"),
-            rows: 0,
-            overrides: vec![],
-        },
-        FixtureTable {
-            name: "fixed_shunts",
-            fields: canonical("fixed_shunts"),
-            rows: 0,
-            overrides: vec![],
-        },
-        FixtureTable {
-            name: "switched_shunts",
-            fields: canonical("switched_shunts"),
-            rows: 0,
-            overrides: vec![],
-        },
-        FixtureTable {
-            name: "transformers_2w",
-            fields: canonical("transformers_2w"),
-            rows: 0,
-            overrides: vec![],
-        },
-        FixtureTable {
-            name: "transformers_3w",
-            fields: canonical("transformers_3w"),
-            rows: 0,
-            overrides: vec![],
-        },
-        FixtureTable {
-            name: "areas",
-            fields: canonical("areas"),
-            rows: 0,
-            overrides: vec![],
-        },
-        FixtureTable {
-            name: "zones",
-            fields: canonical("zones"),
-            rows: 0,
-            overrides: vec![],
-        },
-        FixtureTable {
-            name: "owners",
-            fields: canonical("owners"),
-            rows: 0,
-            overrides: vec![],
-        },
-        FixtureTable {
-            name: "contingencies",
-            // Snapshot exports emit only the 2 base columns with `item`-named
-            // nullable list contents.
-            fields: canonical("contingencies").into_iter().take(2).collect(),
-            rows: 0,
-            overrides: vec![],
-        },
-        FixtureTable {
-            name: "interfaces",
-            fields: canonical("interfaces"),
-            rows: 0,
-            overrides: vec![],
-        },
-        FixtureTable {
-            name: "dynamics_models",
-            fields: canonical("dynamics_models"),
-            rows: 0,
-            overrides: vec![],
-        },
-        FixtureTable {
-            name: "buses_solved",
-            fields: solved_prefix(&buses_solved_schema(), 3),
-            rows: 3,
-            overrides: vec![(
-                0,
-                Arc::new(Int32Array::from(vec![Some(1), Some(2), Some(3)])) as ArrayRef,
-            )],
-        },
-        FixtureTable {
-            name: "generators_solved",
-            fields: snapshotize_schema(&generators_solved_snapshot_dialect_schema()),
-            rows: 0,
-            overrides: vec![],
-        },
-        FixtureTable {
-            name: "q_limits_solved",
-            fields: snapshotize_schema(&q_limits_solved_schema()),
-            rows: 0,
-            overrides: vec![],
-        },
-        FixtureTable {
-            name: "switched_shunts_solved",
-            fields: solved_prefix(&switched_shunts_solved_schema(), 4),
-            rows: 0,
-            overrides: vec![],
-        },
-        FixtureTable {
-            name: "multi_section_lines",
-            fields: snapshotize_schema(&multi_section_lines_snapshot_dialect_schema()),
-            rows: 0,
-            overrides: vec![],
-        },
-        FixtureTable {
-            name: "dc_lines_2w",
-            fields: snapshotize_schema(&dc_lines_2w_snapshot_dialect_schema()),
-            rows: 0,
-            overrides: vec![],
-        },
-        FixtureTable {
-            name: "switched_shunt_banks",
-            fields: snapshotize_schema(&switched_shunt_banks_snapshot_dialect_schema()),
-            rows: 0,
-            overrides: vec![],
-        },
-        FixtureTable {
-            name: "dc_converters",
-            fields: canonical("dc_converters"),
-            rows: 0,
-            overrides: vec![],
-        },
-        FixtureTable {
-            name: "feasibility_certificate_buses",
-            fields: snapshotize_schema(&feasibility_certificate_buses_schema()),
-            rows: 0,
-            overrides: vec![],
-        },
-    ];
-
-    let mut root_fields: Vec<Field> = Vec::new();
-    let mut root_columns: Vec<ArrayRef> = Vec::new();
-    let mut root_meta: HashMap<String, String> = schema_metadata();
-    root_meta.insert(METADATA_KEY_VERSION.to_string(), version.to_string());
-    root_meta.insert(METADATA_KEY_RPF_VERSION.to_string(), version.to_string());
-    root_meta.insert(METADATA_KEY_BRANDING.to_string(), BRANDING.to_string());
-    root_meta.insert("rpf.case_mode".to_string(), "solved_snapshot".to_string());
-    root_meta.insert(
-        "rpf.solved_state_presence".to_string(),
-        "actual_solved".to_string(),
-    );
-
-    for table in &tables {
-        let (_, _, arrow_fields) = null_struct(table.fields.clone(), pad_len);
-        let mut children: Vec<ArrayRef> = arrow_fields
-            .iter()
-            .map(|field| new_null_array(field.data_type(), pad_len))
-            .collect();
-        for (column_index, values) in &table.overrides {
-            let tail = new_null_array(values.data_type(), pad_len - values.len());
-            children[*column_index] = concat(&[values.as_ref(), tail.as_ref()])?;
-        }
-        let array = Arc::new(StructArray::new(arrow_fields.clone(), children, None)) as ArrayRef;
-        root_fields.push(Field::new(table.name, DataType::Struct(arrow_fields), true));
-        root_columns.push(array);
-        root_meta.insert(row_count_metadata_key(table.name), table.rows.to_string());
-    }
-
-    let root_schema = Arc::new(Schema::new_with_metadata(root_fields, root_meta));
-    let root_batch = RecordBatch::try_new(root_schema.clone(), root_columns)?;
-
-    let mut out = File::create(path)?;
-    let mut writer = FileWriter::try_new(&mut out, &root_schema)?;
-    writer.write_metadata(METADATA_KEY_VERSION, version);
-    writer.write_metadata(METADATA_KEY_RPF_VERSION, version);
-    writer.write_metadata(METADATA_KEY_BRANDING, BRANDING);
-    writer.write(&root_batch)?;
+// Bypass the canonical writer in negative tests. Preserve all unmodified fields,
+// logical row counts, padding and feature flags from the valid control.
+fn write_ipc(path: &Path, batch: &RecordBatch, stamp: &str, alias: &str) -> Result<()> {
+    let mut metadata = batch.schema().metadata().clone();
+    metadata.insert(METADATA_KEY_RPF_VERSION.into(), stamp.into());
+    metadata.insert(METADATA_KEY_VERSION.into(), alias.into());
+    let schema = Arc::new(Schema::new_with_metadata(
+        batch.schema().fields().clone(),
+        metadata,
+    ));
+    let mut writer = FileWriter::try_new(File::create(path)?, &schema)?;
+    writer.write_metadata(METADATA_KEY_RPF_VERSION, stamp);
+    writer.write_metadata(METADATA_KEY_VERSION, alias);
+    writer.write(&RecordBatch::try_new(schema, batch.columns().to_vec())?)?;
     writer.finish()?;
     Ok(())
 }
 
 #[test]
-fn reads_synthetic_solved_snapshot_layout() -> Result<()> {
-    let tmp_dir = std::env::temp_dir().join("raptrix_cim_arrow_v0144_snapshot_read");
-    std::fs::create_dir_all(&tmp_dir)?;
-    let path = tmp_dir.join("synthetic_v0144_solved_snapshot.rpf");
-    write_synthetic_solved_snapshot(&path, "v0.14.5")?;
-
+fn canonical_snapshot_preserves_logical_rows_and_sidecars() -> Result<()> {
+    let path = common::write_snapshot("canonical_snapshot")?;
     let tables = read_rpf_tables(&path)?;
-    let by_name: HashMap<&str, &RecordBatch> = tables
-        .iter()
-        .map(|(name, batch)| (name.as_str(), batch))
-        .collect();
-
-    // Row trimming honors rpf.rows.* despite pad rows.
-    let buses = by_name.get("buses").context("buses missing")?;
-    assert_eq!(buses.num_rows(), 3);
-    let bus_id = buses
-        .column(0)
-        .as_any()
-        .downcast_ref::<Int32Array>()
-        .context("bus_id must be Int32")?;
-    assert_eq!(bus_id.values(), &[1, 2, 3]);
-
-    let branches = by_name.get("branches").context("branches missing")?;
-    assert_eq!(branches.num_rows(), 2);
-
-    // Truncated snapshot metadata reconstructs to the full canonical shape
-    // with null-padded trailing baseline provenance columns.
-    let metadata = by_name.get("metadata").context("metadata missing")?;
-    assert_eq!(metadata.num_rows(), 1);
-    let full_len = metadata_schema().fields().len();
-    assert_eq!(metadata.schema().fields().len(), full_len);
-    let cl_idx = metadata
-        .schema()
-        .index_of("computational_load_mode")
-        .context("computational_load_mode")?;
-    for index in (cl_idx + 1)..full_len {
+    assert_eq!(tables[18].0, "dc_converters");
+    let metadata = rpf_file_metadata(&path)?;
+    assert!(!metadata.contains_key("raptrix.features.dc_converters"));
+    let by_name: HashMap<_, _> = tables.into_iter().collect();
+    assert_eq!(by_name["dc_converters"].num_rows(), 0);
+    assert_eq!(by_name["switched_shunts_solved"].num_rows(), 0);
+    for (name, batch) in &by_name {
         assert_eq!(
-            metadata.column(index).null_count(),
-            metadata.num_rows(),
-            "trailing metadata column {} should be null-padded",
-            metadata.schema().field(index).name()
+            batch.schema().fields(),
+            table_schema(name).unwrap().fields()
+        );
+        assert_eq!(
+            metadata[&row_count_metadata_key(name)],
+            batch.num_rows().to_string()
         );
     }
-
-    // Extension tables match the snapshot dialect layouts.
-    let msl = by_name
-        .get("multi_section_lines")
-        .context("multi_section_lines missing")?;
-    assert_eq!(msl.schema().fields().len(), 8);
-    assert_eq!(msl.schema().field(1).name(), "parent_line_id");
-
-    let dc = by_name.get("dc_lines_2w").context("dc_lines_2w missing")?;
-    assert_eq!(dc.schema().fields().len(), 11);
-    assert_eq!(dc.schema().field(4).name(), "is_vsc");
-    let converters = by_name
-        .get("dc_converters")
-        .context("dc_converters missing")?;
-    assert_eq!(converters.num_rows(), 0);
-
-    let banks = by_name
-        .get("switched_shunt_banks")
-        .context("switched_shunt_banks missing")?;
-    assert_eq!(banks.schema().fields().len(), 8);
-    assert_eq!(banks.schema().field(0).name(), "bank_id");
-
-    // v0.12.4 optional tables are surfaced.
-    assert!(by_name.contains_key("q_limits_solved"));
-    assert!(by_name.contains_key("feasibility_certificate_buses"));
-
-    // Solved-state tables with short field prefixes null-pad to canonical widths.
-    let buses_solved = by_name
-        .get("buses_solved")
-        .context("buses_solved missing")?;
-    assert_eq!(
-        buses_solved.schema().fields().len(),
-        buses_solved_schema().fields().len()
-    );
-
-    // transformers_2w is structurally present (zero rows in this fixture).
-    let t2w = by_name
-        .get("transformers_2w")
-        .context("transformers_2w missing")?;
-    assert_eq!(t2w.num_rows(), 0);
-
-    Ok(())
-}
-
-#[test]
-fn rejects_unknown_future_version() -> Result<()> {
-    let tmp_dir = std::env::temp_dir().join("raptrix_cim_arrow_v0125_snapshot_gate");
-    std::fs::create_dir_all(&tmp_dir)?;
-    let path = tmp_dir.join("synthetic_future_version.rpf");
-    write_synthetic_solved_snapshot(&path, "v0.12.6")?;
-
-    let err = read_rpf_tables(&path).expect_err("future versions must be rejected");
-    let message = format!("{err:#}");
+    for (name, flag) in [
+        (
+            "contingency_outcomes",
+            "raptrix.features.contingency_outcomes",
+        ),
+        ("sal_provenance", "raptrix.features.sal_provenance"),
+        ("scenario_context", "raptrix.features.scenario_context"),
+        ("q_limits_solved", "raptrix.features.q_limits_solved"),
+        (
+            "feasibility_certificate_buses",
+            METADATA_KEY_FEATURE_FEASIBILITY_CERTIFICATE,
+        ),
+    ] {
+        assert_eq!(by_name[name].num_rows(), 1);
+        assert_eq!(metadata[flag], "true");
+    }
     assert!(
-        message.contains("unsupported RPF version 'v0.12.6'"),
-        "unexpected error: {message}"
+        by_name["contingencies"]
+            .column_by_name("risk_score")
+            .is_none()
     );
+    let score = by_name["contingency_outcomes"]
+        .column_by_name("risk_score")
+        .unwrap()
+        .as_any()
+        .downcast_ref::<Float64Array>()
+        .unwrap();
+    assert_eq!(score.value(0), 0.91);
+    for (name, column) in [
+        ("scenario_context", "created_timestamp_utc"),
+        ("sal_provenance", "sal_enhancement_timestamp"),
+    ] {
+        let ts = by_name[name]
+            .column_by_name(column)
+            .unwrap()
+            .as_any()
+            .downcast_ref::<TimestampMicrosecondArray>()
+            .unwrap();
+        assert_eq!(ts.value(0), 1_700_000_000_123_456);
+    }
+    std::fs::remove_file(path)?;
     Ok(())
 }
 
-/// Optional local check against a real solved-snapshot export. Skipped when no
-/// external fixture is available (e.g. in CI); never references case names.
 #[test]
-fn reads_external_solved_snapshot_when_available() -> Result<()> {
-    let Ok(path) = std::env::var("RAPTRIX_SOLVED_SNAPSHOT_RPF") else {
-        eprintln!(
-            "[test] skipping external solved-snapshot read: RAPTRIX_SOLVED_SNAPSHOT_RPF not set"
-        );
-        return Ok(());
-    };
-    let path = std::path::PathBuf::from(path);
-    if !path.exists() {
-        eprintln!("[test] skipping external solved-snapshot read: file not found");
-        return Ok(());
+fn read_by_root_name_but_reject_stale_or_conflicting_versions() -> Result<()> {
+    let path = common::write_snapshot("snapshot_gate")?;
+    let root = root_batch(&path)?;
+    let reordered = root.project(&(0..root.num_columns()).rev().collect::<Vec<_>>())?;
+    for stamp in ["v0.14.7", "0.14.7"] {
+        write_ipc(&path, &reordered, stamp, stamp)?;
+        assert_eq!(read_rpf_tables(&path)?.len(), root.num_columns());
     }
+    for (stamp, alias) in [
+        ("v0.14.6", "v0.14.6"),
+        ("v0.15.0", "v0.15.0"),
+        (RPF_VERSION, "v0.14.6"),
+    ] {
+        write_ipc(&path, &root, stamp, alias)?;
+        assert!(
+            read_rpf_tables(&path).is_err(),
+            "accepted {stamp} / {alias}"
+        );
+    }
+    let missing_dc = root.project(
+        &(0..root.num_columns())
+            .filter(|&i| i != 18)
+            .collect::<Vec<_>>(),
+    )?;
+    write_ipc(&path, &missing_dc, RPF_VERSION, RPF_VERSION)?;
+    assert!(format!("{:#}", read_rpf_tables(&path).unwrap_err()).contains("dc_converters"));
+    std::fs::remove_file(path)?;
+    Ok(())
+}
 
-    let tables = read_rpf_tables(&path)?;
-    let names: Vec<&str> = tables.iter().map(|(name, _)| name.as_str()).collect();
-    assert!(names.contains(&"buses"));
-    assert!(names.contains(&"branches"));
-    let metadata = tables
+fn old_empty_table(fields: &[(&str, DataType)], len: usize) -> ArrayRef {
+    let fields: Fields = fields
         .iter()
-        .find(|(name, _)| name == "metadata")
-        .map(|(_, batch)| batch)
-        .context("metadata missing")?;
-    assert_eq!(metadata.schema().fields().len(), 45);
+        .map(|(name, ty)| Field::new(*name, ty.clone(), true))
+        .collect();
+    new_null_array(&DataType::Struct(fields), len)
+}
+
+fn root_table<'a>(root: &'a RecordBatch, name: &str) -> &'a StructArray {
+    root.column_by_name(name)
+        .unwrap()
+        .as_any()
+        .downcast_ref::<StructArray>()
+        .unwrap()
+}
+
+fn project_table(root: &RecordBatch, name: &str, indices: &[usize]) -> ArrayRef {
+    let original = root_table(root, name);
+    let fields = indices
+        .iter()
+        .map(|&i| original.fields()[i].clone())
+        .collect();
+    let values = indices
+        .iter()
+        .map(|&i| original.column(i).clone())
+        .collect();
+    Arc::new(StructArray::new(fields, values, original.nulls().cloned()))
+}
+
+#[test]
+fn restamping_does_not_make_any_retired_layout_readable() -> Result<()> {
+    use DataType::{Boolean, Float64, Int32, List, Utf8};
+
+    let path = common::write_snapshot("snapshot_layouts")?;
+    let root = root_batch(&path)?;
+    let len = root.num_rows();
+    let definitions = root_table(&root, "contingencies");
+    let outcomes = root_table(&root, "contingency_outcomes");
+    let mut inline_fields = definitions.fields().to_vec();
+    let mut inline_values = definitions.columns().to_vec();
+    inline_fields.splice(2..2, outcomes.fields()[1..].iter().cloned());
+    inline_values.splice(2..2, outcomes.columns()[1..].iter().cloned());
+    let inline = StructArray::new(inline_fields.into(), inline_values, None);
+
+    // A different list item name/nullability is a wire change even with identical data.
+    let elements = definitions
+        .column(1)
+        .as_any()
+        .downcast_ref::<ListArray>()
+        .unwrap();
+    let changed_list = ListArray::new(
+        Arc::new(Field::new("item", elements.value_type(), true)),
+        elements.offsets().clone(),
+        elements.values().clone(),
+        elements.nulls().cloned(),
+    );
+    let mut changed_fields = definitions.fields().to_vec();
+    let mut changed_values = definitions.columns().to_vec();
+    changed_fields[1] = Arc::new(Field::new(
+        "elements",
+        changed_list.data_type().clone(),
+        false,
+    ));
+    changed_values[1] = Arc::new(changed_list);
+    let nested = StructArray::new(changed_fields.into(), changed_values, None);
+    let metadata_width = root_table(&root, "metadata").num_columns();
+    let variants = [
+        ("contingencies", Arc::new(inline) as ArrayRef),
+        ("contingencies", Arc::new(nested) as ArrayRef),
+        (
+            "multi_section_lines",
+            old_empty_table(
+                &[
+                    ("line_id", Int32),
+                    ("parent_line_id", Int32),
+                    ("section_index", Int32),
+                    ("section_branch_id", Int32),
+                    ("from_bus_id", Int32),
+                    ("to_bus_id", Int32),
+                    ("status", Boolean),
+                    ("name", Utf8),
+                ],
+                len,
+            ),
+        ),
+        (
+            "dc_lines_2w",
+            old_empty_table(
+                &[
+                    ("dc_line_id", Int32),
+                    ("from_bus_id", Int32),
+                    ("to_bus_id", Int32),
+                    ("status", Boolean),
+                    ("is_vsc", Boolean),
+                    ("control_mode", Utf8),
+                    ("name", Utf8),
+                    ("p_setpoint_mw", Float64),
+                    ("p_min_mw", Float64),
+                    ("p_max_mw", Float64),
+                    ("loss_factor", Float64),
+                ],
+                len,
+            ),
+        ),
+        (
+            "switched_shunt_banks",
+            old_empty_table(
+                &[
+                    ("bank_id", Int32),
+                    ("bus_id", Int32),
+                    ("status", Boolean),
+                    ("v_low", Float64),
+                    ("v_high", Float64),
+                    ("b_steps", List(Arc::new(Field::new("item", Float64, true)))),
+                    ("current_step", Int32),
+                    ("name", Utf8),
+                ],
+                len,
+            ),
+        ),
+        (
+            "generators_solved",
+            project_table(&root, "generators_solved", &[0, 1, 4, 5, 6]),
+        ),
+        (
+            "buses_solved",
+            project_table(&root, "buses_solved", &[0, 1, 2]),
+        ),
+        (
+            "contingencies",
+            project_table(&root, "contingencies", &[0, 1]),
+        ),
+        (
+            "metadata",
+            project_table(
+                &root,
+                "metadata",
+                &(0..metadata_width - 1).collect::<Vec<_>>(),
+            ),
+        ),
+    ];
+    for (name, variant) in variants {
+        let idx = root.schema().index_of(name)?;
+        let mut fields = root.schema().fields().to_vec();
+        let mut columns = root.columns().to_vec();
+        fields[idx] = Arc::new(Field::new(name, variant.data_type().clone(), true));
+        columns[idx] = variant;
+        let schema = Schema::new_with_metadata(fields, root.schema().metadata().clone());
+        let changed = RecordBatch::try_new(Arc::new(schema), columns)?;
+        write_ipc(&path, &changed, RPF_VERSION, RPF_VERSION)?;
+        let err = read_rpf_tables(&path).expect_err(name);
+        assert!(format!("{err:#}").contains(name), "{name}: {err:#}");
+        assert!(inspect_rpf_file(&path).is_err(), "health accepted {name}");
+    }
+    std::fs::remove_file(path)?;
+    Ok(())
+}
+
+#[test]
+fn external_solved_snapshot_when_configured() -> Result<()> {
+    if let Some(path) = std::env::var_os("RAPTRIX_SOLVED_SNAPSHOT_RPF") {
+        let tables: HashMap<_, _> = read_rpf_tables(std::path::PathBuf::from(path))?
+            .into_iter()
+            .collect();
+        assert!(tables["buses_solved"].num_rows() > 0);
+        assert_eq!(
+            tables["generators_solved"].schema().fields(),
+            raptrix_cim_arrow::generators_solved_schema().fields()
+        );
+    }
     Ok(())
 }

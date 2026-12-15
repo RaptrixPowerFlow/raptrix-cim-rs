@@ -11,11 +11,11 @@ mod batch_metrics;
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, ensure};
 use arrow::array::Array;
 use arrow::record_batch::RecordBatch;
 
-use crate::io::{read_rpf_tables, rpf_file_metadata};
+use crate::io::{read_rpf_tables, rpf_file_metadata, validate_supported_rpf_version};
 use crate::schema::{
     METADATA_KEY_CASE_MODE, METADATA_KEY_LOADS_ZIP_FIDELITY_PRESENCE,
     METADATA_KEY_SOLVED_STATE_PRESENCE, METADATA_KEY_SOLVER_ACCURACY,
@@ -27,7 +27,7 @@ use crate::schema::{
     METADATA_KEY_TOPOLOGY_MAIN_ISLAND_BUS_COUNT, METADATA_KEY_VALIDATION_MODE, TABLE_BRANCHES,
     TABLE_BUSES, TABLE_BUSES_SOLVED, TABLE_FIXED_SHUNTS, TABLE_GENERATORS, TABLE_GENERATORS_SOLVED,
     TABLE_LOADS, TABLE_METADATA, TABLE_SWITCHED_SHUNT_BANKS, TABLE_SWITCHED_SHUNTS,
-    TABLE_TRANSFORMERS_2W, TABLE_TRANSFORMERS_3W,
+    TABLE_TRANSFORMERS_2W, TABLE_TRANSFORMERS_3W, all_table_schemas, table_schema,
 };
 
 /// In-memory RPF interchange used by [`inspect_rpf_case`].
@@ -151,6 +151,8 @@ pub struct RpfTopologySignals {
 /// Convergence and solve-quality hints — every `Option` is `None` when the source data is absent.
 #[derive(Debug, Clone, PartialEq)]
 pub struct RpfConvergenceHints {
+    /// A nonempty bus-state payload, including warm-start seeds. This is not proof
+    /// of an actual solve; check `RpfTopologySignals::solved_state_presence`.
     pub solve_data_present: bool,
     pub solver_iterations: Option<i32>,
     pub solver_accuracy: Option<f64>,
@@ -182,16 +184,44 @@ pub fn inspect_rpf_file(path: impl AsRef<Path>) -> Result<RpfCaseHealth> {
         .with_context(|| format!("failed to read RPF tables from {}", path.display()))?;
     let metadata = rpf_file_metadata(path)
         .with_context(|| format!("failed to read RPF metadata from {}", path.display()))?;
-    inspect_rpf_case(&RpfTables::from_read_result(tables, metadata))
+    // read_rpf_tables already checked the wire layout and required tables.
+    collect_health(&RpfTables::from_read_result(tables, metadata))
 }
 
 /// Inspects loaded canonical RPF tables and file metadata.
 pub fn inspect_rpf_case(input: &RpfTables) -> Result<RpfCaseHealth> {
+    validate_supported_rpf_version(&input.file_metadata)?;
+    let mut required: HashMap<_, _> = all_table_schemas().into_iter().collect();
+    for (name, batch) in &input.tables {
+        ensure!(name != "dynamics", "invalid RPF root table alias '{name}'");
+        if let Some(schema) = required
+            .remove(name.as_str())
+            .or_else(|| table_schema(name))
+        {
+            ensure!(
+                batch.schema().fields() == schema.fields(),
+                "{name}: expected canonical schema"
+            );
+        }
+    }
+    if let Some(name) = required.keys().next() {
+        anyhow::bail!("missing required table '{name}'");
+    }
+    let tables = input
+        .tables
+        .iter()
+        .map(|(name, batch)| (name.as_str(), batch))
+        .collect();
+    crate::validation::validate_relations(&tables, &input.file_metadata)?;
+    collect_health(input)
+}
+
+fn collect_health(input: &RpfTables) -> Result<RpfCaseHealth> {
     let counts = collect_counts(input)?;
     let aggregates = collect_aggregates(input)?;
     let topology = collect_topology(input)?;
     let convergence = collect_convergence(input)?;
-    let (grade, reasons) = grade_case(input, &counts, &aggregates, &topology, &convergence);
+    let (grade, reasons) = grade_case(&counts, &aggregates, &topology, &convergence);
     Ok(RpfCaseHealth {
         grade,
         reasons,
@@ -346,14 +376,7 @@ fn collect_topology(input: &RpfTables) -> Result<RpfTopologySignals> {
     let zip_fidelity = input
         .file_metadata
         .get(METADATA_KEY_LOADS_ZIP_FIDELITY_PRESENCE)
-        .cloned()
-        .or_else(|| {
-            batch_metrics::table_batch(&input.tables, TABLE_METADATA).and_then(|b| {
-                batch_metrics::metadata_utf8_at(b, "zip_fidelity_presence", 0)
-                    .ok()
-                    .flatten()
-            })
-        });
+        .cloned();
 
     let (island_count, main_island, detached, det_net, det_load, det_gen, source) =
         if let (Some(ic), Some(main)) = (
@@ -629,45 +652,6 @@ fn recompute_topology(input: &RpfTables) -> Result<TopologyDiagnostics> {
         }
     }
 
-    let mut network_pairs: HashSet<(i32, i32)> = HashSet::new();
-    let mut add_pair = |a: i32, b: i32| {
-        if a <= 0 || b <= 0 || a == b {
-            return;
-        }
-        let pair = if a < b { (a, b) } else { (b, a) };
-        network_pairs.insert(pair);
-    };
-    if let Some(br) = branches {
-        let from = batch_metrics::column_i32(br, "from_bus_id")?;
-        let to = batch_metrics::column_i32(br, "to_bus_id")?;
-        let status = batch_metrics::column_bool(br, "status")?;
-        if let (Some(from), Some(to)) = (from, to) {
-            for row in 0..br.num_rows() {
-                let ins = status
-                    .and_then(|s| s.is_valid(row).then(|| s.value(row)))
-                    .unwrap_or(true);
-                if ins && from.is_valid(row) && to.is_valid(row) {
-                    add_pair(from.value(row), to.value(row));
-                }
-            }
-        }
-    }
-    if let Some(xf) = xf2 {
-        let from = batch_metrics::column_i32(xf, "from_bus_id")?;
-        let to = batch_metrics::column_i32(xf, "to_bus_id")?;
-        let status = batch_metrics::column_bool(xf, "status")?;
-        if let (Some(from), Some(to)) = (from, to) {
-            for row in 0..xf.num_rows() {
-                let ins = status
-                    .and_then(|s| s.is_valid(row).then(|| s.value(row)))
-                    .unwrap_or(true);
-                if ins && from.is_valid(row) && to.is_valid(row) {
-                    add_pair(from.value(row), to.value(row));
-                }
-            }
-        }
-    }
-
     let mut diagnostics = TopologyDiagnostics {
         island_count: islands.len(),
         main_island_bus_count: islands.first().map_or(0, Vec::len),
@@ -676,19 +660,15 @@ fn recompute_topology(input: &RpfTables) -> Result<TopologyDiagnostics> {
     };
 
     for island in islands.iter().skip(1) {
-        let bus_set: HashSet<i32> = island.iter().copied().collect();
-        let has_load = bus_set.iter().any(|b| load_buses.contains(b));
-        let has_gen = bus_set.iter().any(|b| gen_buses.contains(b));
-        let has_network = network_pairs
-            .iter()
-            .any(|(l, r)| bus_set.contains(l) && bus_set.contains(r));
-        if has_network {
+        // Only in-service, non-self edges join buses, including three-winding units.
+        // A multi-bus component therefore contains an active edge by construction.
+        if island.len() > 1 {
             diagnostics.detached_active_network_island_count += 1;
         }
-        if has_load {
+        if island.iter().any(|b| load_buses.contains(b)) {
             diagnostics.detached_active_load_island_count += 1;
         }
-        if has_gen {
+        if island.iter().any(|b| gen_buses.contains(b)) {
             diagnostics.detached_active_generation_island_count += 1;
         }
     }
@@ -703,16 +683,7 @@ fn collect_convergence(input: &RpfTables) -> Result<RpfConvergenceHints> {
     let gens_solved = batch_metrics::table_batch(&input.tables, TABLE_GENERATORS_SOLVED);
     let gens = batch_metrics::table_batch(&input.tables, TABLE_GENERATORS);
 
-    let solved_presence = file_or_table_meta(
-        input,
-        meta_batch,
-        METADATA_KEY_SOLVED_STATE_PRESENCE,
-        "solved_state_presence",
-    );
-    let solve_data_present = matches!(
-        solved_presence.as_deref(),
-        Some("actual_solved") | Some("seed_only")
-    ) || buses_solved.is_some_and(|b| b.num_rows() > 0);
+    let solve_data_present = buses_solved.is_some_and(|b| b.num_rows() > 0);
 
     let solver_iterations = optional_meta_i32(
         input,
@@ -833,7 +804,6 @@ const VOLTAGE_OUT_OF_BAND_STRESSED: usize = 5;
 const INITIAL_MISMATCH_CAUTION_RMS: f64 = 0.02;
 
 fn grade_case(
-    input: &RpfTables,
     counts: &RpfCaseCounts,
     aggregates: &RpfCaseAggregates,
     topology: &RpfTopologySignals,
@@ -873,14 +843,12 @@ fn grade_case(
         ));
     }
 
-    if let Some(solved) = topology.solved_state_presence.as_deref()
-        && solved == "actual_solved"
+    if topology.solved_state_presence.as_deref() == Some("actual_solved")
         && !convergence.solve_data_present
-        && batch_metrics::table_batch(&input.tables, TABLE_BUSES_SOLVED).is_none()
     {
         rules.push((
             RpfHealthGrade::Pathological,
-            "solved_state_presence=actual_solved but buses_solved table is missing".to_string(),
+            "solved_state_presence=actual_solved but buses_solved has no rows".to_string(),
         ));
     }
 

@@ -18,7 +18,7 @@ Copyright (c) 2026 Raptrix Power
 //!   serialization only; no solver math is implemented here.
 
 use std::borrow::Cow;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::Cursor;
 use std::path::Path;
 use std::sync::Arc;
@@ -29,7 +29,7 @@ use arrow::array::{
     MapBuilder, MapFieldNames, StringBuilder, StringDictionaryBuilder, TimestampMicrosecondBuilder,
     new_null_array,
 };
-use arrow::datatypes::{DataType, Field, Int32Type, UInt32Type};
+use arrow::datatypes::{DataType, Field, Int32Type};
 use arrow::record_batch::RecordBatch;
 use chrono::Utc;
 use raptrix_cim_arrow::{
@@ -46,22 +46,20 @@ use crate::arrow_schema::{
     METADATA_KEY_CASE_MODE, METADATA_KEY_DEFAULT_SHUNT_CONTROL_MODE,
     METADATA_KEY_FEATURE_TOPOLOGY_ONLY, METADATA_KEY_FEATURE_ZERO_INJECTION_STUB,
     METADATA_KEY_IDENTITY_MODEL, METADATA_KEY_LOADS_ZIP_FIDELITY_PRESENCE,
-    METADATA_KEY_SOLVED_SHUNT_STATE_PRESENCE, METADATA_KEY_SOLVED_STATE_PRESENCE,
-    METADATA_KEY_SOLVER_ACCURACY, METADATA_KEY_SOLVER_ANGLE_REFERENCE_DEG,
-    METADATA_KEY_SOLVER_ITERATIONS, METADATA_KEY_SOLVER_MODE, METADATA_KEY_SOLVER_SLACK_BUS_ID,
-    METADATA_KEY_SOLVER_VERSION, METADATA_KEY_TOPOLOGY_DETACHED_ACTIVE_GENERATION_ISLAND_COUNT,
+    METADATA_KEY_SOLVED_STATE_PRESENCE,
+    METADATA_KEY_TOPOLOGY_DETACHED_ACTIVE_GENERATION_ISLAND_COUNT,
     METADATA_KEY_TOPOLOGY_DETACHED_ACTIVE_LOAD_ISLAND_COUNT,
     METADATA_KEY_TOPOLOGY_DETACHED_ACTIVE_NETWORK_ISLAND_COUNT,
     METADATA_KEY_TOPOLOGY_DETACHED_ISLANDS_PRESENT, METADATA_KEY_TOPOLOGY_ISLAND_COUNT,
     METADATA_KEY_TOPOLOGY_MAIN_ISLAND_BUS_COUNT, METADATA_KEY_TRANSFORMER_REPRESENTATION_MODE,
     METADATA_KEY_VALIDATION_MODE, SCHEMA_VERSION, TABLE_AREAS, TABLE_BRANCHES, TABLE_BUSES,
-    TABLE_COMPUTATIONAL_LOAD_PROFILES, TABLE_CONNECTIVITY_NODES, TABLE_CONTINGENCIES,
+    TABLE_CONNECTIVITY_GROUPS, TABLE_CONNECTIVITY_NODES, TABLE_CONTINGENCIES, TABLE_DC_CONVERTERS,
     TABLE_DC_LINES_2W, TABLE_DIAGRAM_OBJECTS, TABLE_DIAGRAM_POINTS, TABLE_DYNAMICS_MODELS,
     TABLE_FIXED_SHUNTS, TABLE_GENERATORS, TABLE_INTERFACES, TABLE_LOADS, TABLE_METADATA,
     TABLE_MULTI_SECTION_LINES, TABLE_NODE_BREAKER_DETAIL, TABLE_OWNERS, TABLE_SWITCH_DETAIL,
     TABLE_SWITCHED_SHUNT_BANKS, TABLE_SWITCHED_SHUNTS, TABLE_TRANSFORMERS_2W,
     TABLE_TRANSFORMERS_3W, TABLE_ZONES, areas_schema, branches_schema, buses_schema,
-    computational_load_profiles_schema, connectivity_groups_schema, connectivity_nodes_schema,
+    connectivity_groups_schema, connectivity_nodes_schema, dc_converters_schema,
     dc_lines_2w_schema, diagram_objects_schema, diagram_points_schema, fixed_shunts_schema,
     generators_schema, interfaces_schema, loads_schema, metadata_schema,
     multi_section_lines_schema, node_breaker_detail_schema, owners_schema, switch_detail_schema,
@@ -160,6 +158,7 @@ pub fn map_psse_zip_terms_to_rpf_pu(
 pub struct WriteOptions {
     pub bus_resolution_mode: BusResolutionMode,
     pub detached_island_policy: DetachedIslandPolicy,
+    /// Emit source TP group mappings, also included automatically with node-breaker detail.
     pub emit_connectivity_groups: bool,
     pub emit_node_breaker_detail: bool,
     pub emit_diagram_layout: bool,
@@ -177,11 +176,9 @@ pub struct WriteOptions {
     pub study_purpose: Option<String>,
     /// v0.8.8: optional scenario tags metadata.
     pub scenario_tags: Vec<String>,
-    /// Explicit case mode written to the metadata row and file-level metadata.
-    /// CIM EQ/TP exports are always `FlatStartPlanning` (default).
+    /// CIM conversion supports flat-start (default) and warm-start planning.
     pub case_mode: CaseMode,
-    /// Solver provenance written when `case_mode = SolvedSnapshot`.
-    /// Must be `None` for planning cases; must be `Some` when `case_mode = SolvedSnapshot`.
+    /// Must be `None` for CIM conversion. Provenance alone is not a solved state.
     pub solver_provenance: Option<SolverProvenance>,
     /// How 3-winding transformers are represented in the exported file (v0.8.7+).
     ///
@@ -194,9 +191,9 @@ pub struct WriteOptions {
     pub default_shunt_control_mode: Option<String>,
     /// v0.10.0: optional `metadata.computational_load_mode` (Arrow Boolean column; null when unset).
     pub computational_load_mode: Option<bool>,
-    /// v0.10.0: append optional root `computational_load_profiles` column (may be zero-row).
+    /// Request `computational_load_profiles` when populated (no rows in a CIM-only export).
     pub emit_computational_load_profiles: bool,
-    /// v0.12.1: append optional canonical `remedial_action_schemes` table.
+    /// Request `remedial_action_schemes` when populated (no rows in a CIM-only export).
     pub emit_remedial_action_schemes: bool,
 }
 
@@ -378,6 +375,8 @@ impl Default for WriteOptions {
 /// Summary emitted by the writer for CLI/reporting.
 #[derive(Debug, Clone, Default)]
 pub struct WriteSummary {
+    /// Required and populated optional tables actually included in the file.
+    pub tables_emitted: usize,
     pub connectivity_bus_count: usize,
     pub final_bus_count: usize,
     pub tp_merged: bool,
@@ -556,22 +555,42 @@ struct SwitchedShuntRow {
     b_steps: Vec<f64>,
     current_step: i32,
     /// Authoritative initial susceptance in per-unit (v0.8.3+).
-    /// For CIM: sum of the first `current_step` cumulative b_steps values.
+    /// For CIM: the cumulative b_steps value at `current_step`.
     /// For PSS/E: BINIT / base_mva written directly by the psse-rs converter.
     b_init_pu: f64,
-    /// Stable per-bank identity (v0.8.5+).  CIM mRID or PSS/E-synthesized id.
-    /// None when not available from source.
-    shunt_id: Option<String>,
+    shunt_id: Arc<str>,
+    mrid: Option<Arc<str>>,
 }
 
 #[derive(Debug, Clone)]
 struct SwitchedShuntBankRow {
-    shunt_id: i32,
+    shunt_id: Arc<str>,
     bank_id: i32,
     b_pu: f64,
     status: bool,
     step: i32,
-    bus_id: i32,
+}
+
+/// Assign once in input file / XML order, before any filtering or reordering.
+#[derive(Default)]
+struct ShuntIds {
+    ordinals: HashMap<i32, usize>,
+    assigned: HashSet<Arc<str>>,
+}
+
+impl ShuntIds {
+    fn assign(&mut self, bus_id: i32, source: Option<&str>) -> Result<Arc<str>> {
+        let ordinal = self.ordinals.entry(bus_id).or_default();
+        *ordinal += 1;
+        let id: Arc<str> = match source.and_then(non_empty_name) {
+            Some(mrid) => Arc::from(mrid),
+            None => Arc::from(format!("{bus_id}_shunt_{ordinal}")),
+        };
+        if !self.assigned.insert(id.clone()) {
+            bail!("duplicate switched_shunts.shunt_id '{id}'");
+        }
+        Ok(id)
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -655,9 +674,8 @@ struct OwnerRow<'a> {
 #[derive(Debug, Clone)]
 struct ConnectivityGroupRow<'a> {
     topological_bus_id: i32,
-    topological_node_mrid: Cow<'a, str>,
-    connectivity_node_mrids: Vec<Cow<'a, str>>,
-    connectivity_count: i32,
+    topological_node_mrid: &'a str,
+    connectivity_node_mrids: Vec<&'a str>,
 }
 
 #[derive(Debug, Clone)]
@@ -960,10 +978,10 @@ fn infer_study_name(cgmes_paths: &[&str]) -> String {
         .unwrap_or_else(|| "cgmes_import".to_string())
 }
 
-fn timestamp_micros_from_rfc3339(value: &str) -> i64 {
+fn timestamp_micros_from_rfc3339(value: &str) -> Result<i64> {
     chrono::DateTime::parse_from_rfc3339(value)
-        .map(|dt| dt.with_timezone(&Utc).timestamp_micros())
-        .unwrap_or_else(|_| Utc::now().timestamp_micros())
+        .map(|dt| dt.timestamp_micros())
+        .context("timestamp_utc must be an RFC3339 timestamp with an explicit time zone")
 }
 
 fn current_timestamp_utc() -> String {
@@ -1602,8 +1620,8 @@ fn enforce_detached_island_policy(
     switched_shunt_rows: &mut Vec<SwitchedShuntRow>,
     switched_shunt_bank_rows: &mut Vec<SwitchedShuntBankRow>,
     node_breaker_rows: &mut Vec<NodeBreakerDetailRow<'static>>,
+    switch_detail_rows: &mut Vec<SwitchDetailRow<'static>>,
     connectivity_node_rows: &mut Vec<ConnectivityNodeDetailRow<'static>>,
-    split_bus_stub_elements: &mut Vec<ContingencyElement<'static>>,
 ) -> Result<()> {
     let diagnostics = classify_islands(
         bus_rows,
@@ -1659,7 +1677,11 @@ fn enforce_detached_island_policy(
     });
     fixed_shunt_rows.retain(|row| main_set.contains(&row.bus_id));
     switched_shunt_rows.retain(|row| main_set.contains(&row.bus_id));
-    switched_shunt_bank_rows.retain(|row| main_set.contains(&row.bus_id));
+    let retained_shunts: HashSet<_> = switched_shunt_rows
+        .iter()
+        .map(|row| row.shunt_id.as_ref())
+        .collect();
+    switched_shunt_bank_rows.retain(|row| retained_shunts.contains(row.shunt_id.as_ref()));
     node_breaker_rows.retain(|row| {
         row.from_bus_id
             .map(|bus_id| main_set.contains(&bus_id))
@@ -1669,12 +1691,12 @@ fn enforce_detached_island_policy(
                 .map(|bus_id| main_set.contains(&bus_id))
                 .unwrap_or(true)
     });
+    let retained_switches: HashSet<_> = node_breaker_rows
+        .iter()
+        .map(|row| row.switch_id.as_ref())
+        .collect();
+    switch_detail_rows.retain(|row| retained_switches.contains(row.switch_id.as_ref()));
     connectivity_node_rows.retain(|row| {
-        row.bus_id
-            .map(|bus_id| main_set.contains(&bus_id))
-            .unwrap_or(true)
-    });
-    split_bus_stub_elements.retain(|row| {
         row.bus_id
             .map(|bus_id| main_set.contains(&bus_id))
             .unwrap_or(true)
@@ -1733,6 +1755,16 @@ pub fn write_complete_rpf_with_options(
         bail!("output_path must end with .rpf for Arrow IPC interchange output; got {output_path}");
     }
 
+    // CIM profiles do not supply the solved-state tables. A mode label and
+    // solver attribution alone must never turn a planning case into a solve.
+    let solved_state_presence = SolvedStatePresence::NotComputed;
+    validate_case_mode_consistency(options.case_mode, solved_state_presence).context(
+        "CIM conversion cannot emit solved_snapshot: solver_provenance cannot replace solved rows",
+    )?;
+    if options.solver_provenance.is_some() {
+        bail!("solver_provenance is not valid for a CIM planning case");
+    }
+
     let topology = parse_eq_topology_rows(
         cgmes_paths,
         options.bus_resolution_mode,
@@ -1757,13 +1789,11 @@ pub fn write_complete_rpf_with_options(
         mut fixed_shunt_rows,
         mut switched_shunt_rows,
         mut switched_shunt_bank_rows,
-        connectivity_group_rows,
         mut node_breaker_rows,
-        switch_detail_rows,
+        mut switch_detail_rows,
         mut connectivity_node_rows,
         diagram_object_rows,
         diagram_point_rows,
-        mut split_bus_stub_elements,
         dy_model_specs,
     ) = topology;
 
@@ -1779,9 +1809,11 @@ pub fn write_complete_rpf_with_options(
         &mut switched_shunt_rows,
         &mut switched_shunt_bank_rows,
         &mut node_breaker_rows,
+        &mut switch_detail_rows,
         &mut connectivity_node_rows,
-        &mut split_bus_stub_elements,
     )?;
+    let (connectivity_group_rows, split_bus_stub_elements) =
+        connectivity_groups_from_nodes(&connectivity_node_rows, options.bus_resolution_mode);
 
     validate_pre_write_contract(
         &bus_rows,
@@ -1808,32 +1840,6 @@ pub fn write_complete_rpf_with_options(
     // v0.8.4: validate planning fields are finite before any solved-state checks.
     validate_planning_fields_finite(&bus_rows)?;
 
-    // v0.8.4: determine solved_state_presence from case_mode and options.
-    let solved_state_presence = match options.case_mode {
-        CaseMode::SolvedSnapshot => SolvedStatePresence::ActualSolved,
-        CaseMode::FlatStartPlanning | CaseMode::WarmStartPlanning => {
-            SolvedStatePresence::NotComputed
-        }
-    };
-
-    // v0.8.4: fail fast on contradictory case_mode / solved_state_presence.
-    validate_case_mode_consistency(options.case_mode, solved_state_presence)?;
-
-    // v0.8.4: SolvedSnapshot requires solver provenance; planning cases must not carry it.
-    if options.case_mode == CaseMode::SolvedSnapshot && options.solver_provenance.is_none() {
-        bail!(
-            "export contract violation: case_mode=solved_snapshot requires solver_provenance \
-             to be set in WriteOptions so the metadata row carries accurate solver attribution"
-        );
-    }
-    if options.case_mode != CaseMode::SolvedSnapshot && options.solver_provenance.is_some() {
-        bail!(
-            "export contract violation: solver_provenance must only be set when \
-             case_mode=solved_snapshot; got case_mode='{}'",
-            options.case_mode.as_str()
-        );
-    }
-
     let study_name = options
         .study_name
         .clone()
@@ -1852,31 +1858,6 @@ pub fn write_complete_rpf_with_options(
         VALIDATION_MODE_SOLVED_READY
     };
 
-    // v0.8.4: extract solver provenance fields (all None for planning cases).
-    // v0.8.5: also extract angle-reference and shunt state provenance.
-    let (
-        sv_version,
-        sv_iterations,
-        sv_accuracy,
-        sv_mode,
-        sv_slack_bus_id,
-        sv_angle_ref_deg,
-        sv_shunt_state_presence,
-    ) = if let Some(ref prov) = options.solver_provenance {
-        (
-            prov.solver_version.as_deref().map(Cow::Borrowed),
-            prov.solver_iterations,
-            prov.solver_accuracy,
-            prov.solver_mode.as_deref().map(Cow::Borrowed),
-            prov.slack_bus_id_solved,
-            prov.angle_reference_deg,
-            prov.solved_shunt_state_presence
-                .map(|s| Cow::Borrowed(s.as_str())),
-        )
-    } else {
-        (None, None, None, None, None, None, None)
-    };
-
     let metadata_row = MetadataRow {
         base_mva: options.base_mva,
         frequency_hz: options.frequency_hz,
@@ -1886,21 +1867,20 @@ pub fn write_complete_rpf_with_options(
         study_name: Cow::Owned(study_name.clone()),
         timestamp_utc: Cow::Owned(snapshot_timestamp_utc.clone()),
         raptrix_version: Cow::Borrowed(SCHEMA_VERSION),
-        is_planning_case: options.case_mode != CaseMode::SolvedSnapshot,
+        is_planning_case: true,
         source_case_id: Cow::Owned(study_name),
         snapshot_timestamp_utc: Cow::Owned(snapshot_timestamp_utc),
         case_fingerprint: Cow::Owned(case_fingerprint.clone()),
         validation_mode: Cow::Borrowed(validation_mode),
         case_mode: Cow::Borrowed(options.case_mode.as_str()),
         solved_state_presence: Some(Cow::Borrowed(solved_state_presence.as_str())),
-        solver_version: sv_version.map(|v| Cow::Owned(v.into_owned())),
-        solver_iterations: sv_iterations,
-        solver_accuracy: sv_accuracy,
-        solver_mode: sv_mode.map(|v| Cow::Owned(v.into_owned())),
-        // v0.8.5
-        slack_bus_id_solved: sv_slack_bus_id,
-        angle_reference_deg: sv_angle_ref_deg,
-        solved_shunt_state_presence: sv_shunt_state_presence.map(|v| Cow::Owned(v.into_owned())),
+        solver_version: None,
+        solver_iterations: None,
+        solver_accuracy: None,
+        solver_mode: None,
+        slack_bus_id_solved: None,
+        angle_reference_deg: None,
+        solved_shunt_state_presence: None,
         // v0.8.8
         modern_grid_profile: options.modern_grid_profile,
         ibr_penetration_pct: options.ibr_penetration_pct,
@@ -1941,17 +1921,11 @@ pub fn write_complete_rpf_with_options(
     ) = dynamics_rows_from_generators_and_dy(&gen_rows, &dy_model_specs);
     let contingencies_batch = build_contingencies_batch(&contingencies_rows)?;
     let dynamics_models_batch = build_dynamics_models_batch(&dynamics_models_rows)?;
-    let _connectivity_groups_batch = build_connectivity_groups_batch(&connectivity_group_rows)?;
-    let node_breaker_detail_batch = build_node_breaker_detail_batch(&node_breaker_rows)?;
-    let switch_detail_batch = build_switch_detail_batch(&switch_detail_rows)?;
-    let connectivity_nodes_batch = build_connectivity_nodes_batch(&connectivity_node_rows)?;
-    let diagram_objects_batch = build_diagram_objects_batch(&diagram_object_rows)?;
-    let diagram_points_batch = build_diagram_points_batch(&diagram_point_rows)?;
 
     let mut table_batches: HashMap<&'static str, RecordBatch> = HashMap::new();
-    table_batches.insert(TABLE_METADATA, metadata_batch.clone());
-    table_batches.insert(TABLE_BUSES, buses_batch.clone());
-    table_batches.insert(TABLE_BRANCHES, branches_batch.clone());
+    table_batches.insert(TABLE_METADATA, metadata_batch);
+    table_batches.insert(TABLE_BUSES, buses_batch);
+    table_batches.insert(TABLE_BRANCHES, branches_batch);
     table_batches.insert(
         TABLE_MULTI_SECTION_LINES,
         RecordBatch::new_empty(Arc::new(multi_section_lines_schema())),
@@ -1960,41 +1934,63 @@ pub fn write_complete_rpf_with_options(
         TABLE_DC_LINES_2W,
         RecordBatch::new_empty(Arc::new(dc_lines_2w_schema())),
     );
-    table_batches.insert(TABLE_GENERATORS, generators_batch.clone());
-    table_batches.insert(TABLE_LOADS, loads_batch.clone());
-    table_batches.insert(TABLE_FIXED_SHUNTS, fixed_shunts_batch.clone());
-    table_batches.insert(TABLE_SWITCHED_SHUNTS, switched_shunts_batch.clone());
-    table_batches.insert(
-        TABLE_SWITCHED_SHUNT_BANKS,
-        switched_shunt_banks_batch.clone(),
-    );
-    table_batches.insert(TABLE_TRANSFORMERS_2W, transformers_2w_batch.clone());
-    table_batches.insert(TABLE_TRANSFORMERS_3W, transformers_3w_batch.clone());
-    table_batches.insert(TABLE_AREAS, areas_batch.clone());
-    table_batches.insert(TABLE_ZONES, zones_batch.clone());
-    table_batches.insert(TABLE_OWNERS, owners_batch.clone());
-    table_batches.insert(TABLE_CONTINGENCIES, contingencies_batch.clone());
+    table_batches.insert(TABLE_GENERATORS, generators_batch);
+    table_batches.insert(TABLE_LOADS, loads_batch);
+    table_batches.insert(TABLE_FIXED_SHUNTS, fixed_shunts_batch);
+    table_batches.insert(TABLE_SWITCHED_SHUNTS, switched_shunts_batch);
+    table_batches.insert(TABLE_SWITCHED_SHUNT_BANKS, switched_shunt_banks_batch);
+    table_batches.insert(TABLE_TRANSFORMERS_2W, transformers_2w_batch);
+    table_batches.insert(TABLE_TRANSFORMERS_3W, transformers_3w_batch);
+    table_batches.insert(TABLE_AREAS, areas_batch);
+    table_batches.insert(TABLE_ZONES, zones_batch);
+    table_batches.insert(TABLE_OWNERS, owners_batch);
+    table_batches.insert(TABLE_CONTINGENCIES, contingencies_batch);
     table_batches.insert(
         TABLE_INTERFACES,
         RecordBatch::new_empty(Arc::new(interfaces_schema())),
     );
-    table_batches.insert(TABLE_DYNAMICS_MODELS, dynamics_models_batch.clone());
+    table_batches.insert(TABLE_DYNAMICS_MODELS, dynamics_models_batch);
+    table_batches.insert(
+        TABLE_DC_CONVERTERS,
+        RecordBatch::new_empty(Arc::new(dc_converters_schema())),
+    );
 
-    if options.emit_computational_load_profiles {
+    let include_connectivity_groups = (options.emit_connectivity_groups
+        || options.emit_node_breaker_detail)
+        && !connectivity_group_rows.is_empty();
+    if include_connectivity_groups {
         table_batches.insert(
-            TABLE_COMPUTATIONAL_LOAD_PROFILES,
-            RecordBatch::new_empty(Arc::new(computational_load_profiles_schema())),
+            TABLE_CONNECTIVITY_GROUPS,
+            build_connectivity_groups_batch(&connectivity_group_rows)?,
         );
     }
 
-    if options.emit_node_breaker_detail {
-        table_batches.insert(TABLE_NODE_BREAKER_DETAIL, node_breaker_detail_batch.clone());
-        table_batches.insert(TABLE_SWITCH_DETAIL, switch_detail_batch.clone());
-        table_batches.insert(TABLE_CONNECTIVITY_NODES, connectivity_nodes_batch.clone());
+    let include_node_breaker_detail =
+        options.emit_node_breaker_detail && !node_breaker_rows.is_empty();
+    if include_node_breaker_detail {
+        table_batches.insert(
+            TABLE_NODE_BREAKER_DETAIL,
+            build_node_breaker_detail_batch(&node_breaker_rows)?,
+        );
+        table_batches.insert(
+            TABLE_SWITCH_DETAIL,
+            build_switch_detail_batch(&switch_detail_rows)?,
+        );
+        table_batches.insert(
+            TABLE_CONNECTIVITY_NODES,
+            build_connectivity_nodes_batch(&connectivity_node_rows)?,
+        );
     }
-    if options.emit_diagram_layout && !diagram_object_rows.is_empty() {
-        table_batches.insert(TABLE_DIAGRAM_OBJECTS, diagram_objects_batch.clone());
-        table_batches.insert(TABLE_DIAGRAM_POINTS, diagram_points_batch.clone());
+    let include_diagram_layout = options.emit_diagram_layout && !diagram_object_rows.is_empty();
+    if include_diagram_layout {
+        table_batches.insert(
+            TABLE_DIAGRAM_OBJECTS,
+            build_diagram_objects_batch(&diagram_object_rows)?,
+        );
+        table_batches.insert(
+            TABLE_DIAGRAM_POINTS,
+            build_diagram_points_batch(&diagram_point_rows)?,
+        );
     }
 
     let topology_diagnostics = classify_islands(
@@ -2080,66 +2076,20 @@ pub fn write_complete_rpf_with_options(
         METADATA_KEY_TRANSFORMER_REPRESENTATION_MODE.to_string(),
         options.transformer_representation_mode.as_str().to_string(),
     );
-    if let Some(ref prov) = options.solver_provenance {
-        if let Some(ref ver) = prov.solver_version {
-            additional_root_metadata.insert(METADATA_KEY_SOLVER_VERSION.to_string(), ver.clone());
-        }
-        if let Some(iters) = prov.solver_iterations {
-            additional_root_metadata.insert(
-                METADATA_KEY_SOLVER_ITERATIONS.to_string(),
-                iters.to_string(),
-            );
-        }
-        if let Some(acc) = prov.solver_accuracy {
-            additional_root_metadata
-                .insert(METADATA_KEY_SOLVER_ACCURACY.to_string(), acc.to_string());
-        }
-        if let Some(ref mode) = prov.solver_mode {
-            additional_root_metadata.insert(METADATA_KEY_SOLVER_MODE.to_string(), mode.clone());
-        }
-        // v0.8.5: angle-reference and shunt-state provenance keys.
-        if let Some(slack_id) = prov.slack_bus_id_solved {
-            additional_root_metadata.insert(
-                METADATA_KEY_SOLVER_SLACK_BUS_ID.to_string(),
-                slack_id.to_string(),
-            );
-        }
-        if let Some(ang_ref) = prov.angle_reference_deg {
-            additional_root_metadata.insert(
-                METADATA_KEY_SOLVER_ANGLE_REFERENCE_DEG.to_string(),
-                ang_ref.to_string(),
-            );
-        }
-        if let Some(shunt_state) = prov.solved_shunt_state_presence {
-            additional_root_metadata.insert(
-                METADATA_KEY_SOLVED_SHUNT_STATE_PRESENCE.to_string(),
-                shunt_state.as_str().to_string(),
-            );
-        }
-    }
 
     write_root_rpf_with_metadata(
         output_path,
         &table_batches,
         &RootWriteOptions {
-            include_node_breaker_detail: options.emit_node_breaker_detail,
-            include_diagram_layout: options.emit_diagram_layout && !diagram_object_rows.is_empty(),
-            contingencies_are_stub: options.contingencies_are_stub || contingencies_are_stub,
-            dynamics_are_stub: options.dynamics_are_stub || dynamics_are_stub,
-            // CIM exporter produces planning cases only; solver core sets this when
-            // assembling solved_snapshot files with buses_solved/generators_solved.
-            include_solved_state: false,
-            include_facts_devices: false,
-            include_facts_solved: false,
+            include_node_breaker_detail,
+            include_connectivity_groups,
+            include_diagram_layout,
             include_computational_load_profiles: options.emit_computational_load_profiles,
             include_remedial_action_schemes: options.emit_remedial_action_schemes,
-            include_contingency_island_analysis: false,
-            // CIM exporter does not synthesize protection-informed contingencies; the closed
-            // core / EMS ingestion paths populate these v0.11.0 optional tables.
-            include_protection_contingencies: false,
-            include_topology_changes: false,
-            include_contingency_sequences: false,
-            include_dc_converters: true,
+            contingencies_are_stub: options.contingencies_are_stub || contingencies_are_stub,
+            dynamics_are_stub: options.dynamics_are_stub || dynamics_are_stub,
+            // No solver, SAL, membership, CLP or RAS rows are synthesized from CIM.
+            ..Default::default()
         },
         &additional_root_metadata,
     )?;
@@ -2156,10 +2106,15 @@ pub fn write_complete_rpf_with_options(
     };
 
     Ok(WriteSummary {
+        tables_emitted: table_batches.len(),
         connectivity_bus_count,
         final_bus_count: bus_rows.len(),
         tp_merged,
-        connectivity_groups_rows: connectivity_group_rows.len(),
+        connectivity_groups_rows: if include_connectivity_groups {
+            connectivity_group_rows.len()
+        } else {
+            0
+        },
         node_breaker_rows: node_breaker_rows.len(),
         switch_detail_rows: switch_detail_rows.len(),
         connectivity_node_rows: connectivity_node_rows.len(),
@@ -2169,6 +2124,54 @@ pub fn write_complete_rpf_with_options(
         dynamics_rows_dy_linked,
         dynamics_rows_eq_fallback,
     })
+}
+
+/// Group only retained, mapped nodes. In connectivity-detail mode there is no
+/// collapsed bus, so the lowest retained member bus anchors the source TP group.
+fn connectivity_groups_from_nodes<'a>(
+    nodes: &'a [ConnectivityNodeDetailRow<'_>],
+    resolution: BusResolutionMode,
+) -> (
+    Vec<ConnectivityGroupRow<'a>>,
+    Vec<ContingencyElement<'static>>,
+) {
+    let mut groups = BTreeMap::new();
+    for node in nodes {
+        let (Some(mrid), Some(bus_id)) = (node.topological_node_mrid.as_deref(), node.bus_id)
+        else {
+            continue;
+        };
+        let group = groups.entry(mrid).or_insert_with(|| ConnectivityGroupRow {
+            topological_bus_id: bus_id,
+            topological_node_mrid: mrid,
+            connectivity_node_mrids: Vec::new(),
+        });
+        group.topological_bus_id = group.topological_bus_id.min(bus_id);
+        group
+            .connectivity_node_mrids
+            .push(node.connectivity_node_mrid.as_ref());
+    }
+
+    let mut splits = Vec::new();
+    if resolution == BusResolutionMode::Topological {
+        for group in groups.values() {
+            let [a, b, ..] = group.connectivity_node_mrids.as_slice() else {
+                continue;
+            };
+            let bus_id = group.topological_bus_id;
+            splits.push(ContingencyElement {
+                element_type: Cow::Borrowed("split_bus"),
+                branch_id: None,
+                bus_id: Some(bus_id),
+                status_change: true,
+                equipment_kind: Some(Cow::Borrowed("split_bus")),
+                equipment_id: Some(Cow::Owned(format!(
+                    "topological_node_id={bus_id};connectivity_node_a={a};connectivity_node_b={b};breaker_mrid=stub"
+                ))),
+            });
+        }
+    }
+    (groups.into_values().collect(), splits)
 }
 
 fn contingency_rows_from_switches_and_stubs(
@@ -2714,13 +2717,11 @@ fn parse_eq_topology_rows(
     Vec<FixedShuntRow<'static>>,
     Vec<SwitchedShuntRow>,
     Vec<SwitchedShuntBankRow>,
-    Vec<ConnectivityGroupRow<'static>>,
     Vec<NodeBreakerDetailRow<'static>>,
     Vec<SwitchDetailRow<'static>>,
     Vec<ConnectivityNodeDetailRow<'static>>,
     Vec<DiagramObjectRow<'static>>,
     Vec<DiagramPointRow<'static>>,
-    Vec<ContingencyElement<'static>>,
     Vec<parser::DyModelSpec>,
 )> {
     let mut lines = Vec::new();
@@ -2915,7 +2916,14 @@ fn parse_eq_topology_rows(
     for group in &connectivity_groups {
         let topological_mrid = group.topological_node_mrid.as_ref();
         for connectivity_mrid in &group.connectivity_node_mrids {
-            conn_to_topo.insert(connectivity_mrid.as_ref(), topological_mrid);
+            if let Some(previous) =
+                conn_to_topo.insert(connectivity_mrid.as_ref(), topological_mrid)
+                && previous != topological_mrid
+            {
+                bail!(
+                    "ConnectivityNode '{connectivity_mrid}' belongs to conflicting TopologicalNodes '{previous}' and '{topological_mrid}'"
+                );
+            }
         }
     }
 
@@ -3925,11 +3933,11 @@ fn parse_eq_topology_rows(
         }
     }
 
-    switched_shunts.sort_unstable_by(|left, right| left.base.m_rid.cmp(&right.base.m_rid));
+    let mut shunt_ids = ShuntIds::default();
     let mut switched_shunt_rows = Vec::with_capacity(switched_shunts.len());
     let mut switched_shunt_bank_rows = Vec::new();
     for shunt in switched_shunts {
-        let shunt_mrid = shunt.base.m_rid.as_ref();
+        let shunt_mrid = shunt.base.m_rid.trim();
         let shunt_terminals = terminals_by_equipment.get(shunt_mrid).with_context(|| {
             format!("missing Terminal linkage for SvShuntCompensator mRID '{shunt_mrid}'")
         })?;
@@ -3980,7 +3988,7 @@ fn parse_eq_topology_rows(
 
         let source_steps = shunt.b_steps.unwrap_or_default();
         let mut capacitive_steps = Vec::new();
-        let numeric_shunt_id = (switched_shunt_rows.len() as i32) + 1;
+        let shunt_id = shunt_ids.assign(bus_id, Some(shunt_mrid))?;
 
         for (index, value) in source_steps.iter().copied().enumerate() {
             if value > 0.0 {
@@ -3989,12 +3997,11 @@ fn parse_eq_topology_rows(
             } else if value < 0.0 {
                 // v0.8.8: inductive steps are emitted in switched_shunt_banks.
                 switched_shunt_bank_rows.push(SwitchedShuntBankRow {
-                    shunt_id: numeric_shunt_id,
+                    shunt_id: shunt_id.clone(),
                     bank_id: (index as i32) + 1,
                     b_pu: value,
                     status: true,
                     step: (index as i32) + 1,
-                    bus_id,
                 });
             }
         }
@@ -4021,63 +4028,14 @@ fn parse_eq_topology_rows(
             b_steps: capacitive_steps,
             current_step,
             b_init_pu,
-            // v0.8.5: CIM path — use ShuntCompensator mRID as stable bank identity.
-            shunt_id: Some(shunt.base.m_rid.to_string()),
+            mrid: (!shunt_mrid.is_empty()).then(|| shunt_id.clone()),
+            shunt_id,
         });
     }
 
-    let mut connectivity_group_rows: Vec<ConnectivityGroupRow<'static>> = Vec::new();
     let mut node_breaker_rows: Vec<NodeBreakerDetailRow<'static>> = Vec::new();
     let mut switch_detail_rows: Vec<SwitchDetailRow<'static>> = Vec::new();
     let mut connectivity_node_rows: Vec<ConnectivityNodeDetailRow<'static>> = Vec::new();
-    let mut split_bus_stub_elements: Vec<ContingencyElement<'static>> = Vec::new();
-    for group in &connectivity_groups {
-        let topological_mrid = group.topological_node_mrid.as_ref().to_owned();
-        let bus_key = if use_topological {
-            topological_mrid.as_str()
-        } else {
-            continue;
-        };
-        let Some(topological_bus_id) = bus_key_to_bus_id.get(bus_key).copied() else {
-            continue;
-        };
-
-        let mut connectivity_node_mrids: Vec<Cow<'static, str>> = group
-            .connectivity_node_mrids
-            .iter()
-            .map(|value| Cow::Owned(value.as_ref().to_owned()))
-            .collect();
-        connectivity_node_mrids.sort_unstable();
-        connectivity_node_mrids.dedup();
-
-        let display_topological = topology_name_by_mrid
-            .get(topological_mrid.as_str())
-            .copied()
-            .unwrap_or(topological_mrid.as_str())
-            .to_owned();
-
-        if connectivity_node_mrids.len() > 1 {
-            let split_id = format!(
-                "topological_node_id={topological_bus_id};connectivity_node_a={};connectivity_node_b={};breaker_mrid=stub",
-                connectivity_node_mrids[0], connectivity_node_mrids[1]
-            );
-            split_bus_stub_elements.push(ContingencyElement {
-                element_type: Cow::Borrowed("split_bus"),
-                branch_id: None,
-                bus_id: Some(topological_bus_id),
-                status_change: true,
-                equipment_kind: Some(Cow::Borrowed("split_bus")),
-                equipment_id: Some(Cow::Owned(split_id)),
-            });
-        }
-
-        connectivity_group_rows.push(ConnectivityGroupRow {
-            topological_bus_id,
-            topological_node_mrid: Cow::Owned(display_topological),
-            connectivity_count: connectivity_node_mrids.len() as i32,
-            connectivity_node_mrids,
-        });
-    }
 
     if !switches.is_empty() {
         switches.sort_unstable_by(|left, right| left.switch_mrid.cmp(&right.switch_mrid));
@@ -4151,37 +4109,37 @@ fn parse_eq_topology_rows(
         }
     }
 
-    if !connectivity_nodes.is_empty() {
-        for node in connectivity_nodes {
-            let bus_id = if use_topological {
-                node.topological_node_mrid
-                    .as_deref()
-                    .and_then(|topological| bus_key_to_bus_id.get(topological))
-                    .copied()
-            } else {
-                bus_key_to_bus_id
-                    .get(node.connectivity_node_mrid.as_str())
-                    .copied()
-            };
-
-            connectivity_node_rows.push(ConnectivityNodeDetailRow {
-                connectivity_node_mrid: Cow::Owned(node.connectivity_node_mrid),
-                topological_node_mrid: node.topological_node_mrid.map(Cow::Owned),
-                bus_id,
-            });
-            let connectivity_key = connectivity_node_rows
-                .last()
-                .map(|row| row.connectivity_node_mrid.as_ref().to_owned())
-                .unwrap_or_default();
-            if emit_node_breaker_detail && !connectivity_key.is_empty() {
-                diagram_element_by_cim_mrid.insert(
-                    connectivity_key.clone(),
-                    DiagramElementResolution {
-                        element_type: "connectivity_node",
-                        element_id: make_diagram_element_id("connectivity_node", &connectivity_key),
-                    },
-                );
-            }
+    // EQ declarations and TP links may be split across profiles or repeated in both.
+    let mut node_keys: Vec<_> = connectivity_nodes
+        .iter()
+        .map(|node| node.connectivity_node_mrid.as_str())
+        .chain(conn_to_topo.keys().copied())
+        .collect();
+    if emit_node_breaker_detail {
+        node_keys.extend(terminals.iter().map(|t| t.connectivity_node_mrid.as_str()));
+    }
+    node_keys.sort_unstable();
+    node_keys.dedup();
+    for key in node_keys {
+        let topological = conn_to_topo.get(key).copied();
+        let bus_key = if use_topological {
+            topological
+        } else {
+            Some(key)
+        };
+        connectivity_node_rows.push(ConnectivityNodeDetailRow {
+            connectivity_node_mrid: Cow::Owned(key.to_owned()),
+            topological_node_mrid: topological.map(|mrid| Cow::Owned(mrid.to_owned())),
+            bus_id: bus_key.and_then(|key| bus_key_to_bus_id.get(key).copied()),
+        });
+        if emit_node_breaker_detail && !key.is_empty() {
+            diagram_element_by_cim_mrid.insert(
+                key.to_owned(),
+                DiagramElementResolution {
+                    element_type: "connectivity_node",
+                    element_id: make_diagram_element_id("connectivity_node", key),
+                },
+            );
         }
     }
 
@@ -4275,18 +4233,16 @@ fn parse_eq_topology_rows(
         fixed_shunt_rows,
         switched_shunt_rows,
         switched_shunt_bank_rows,
-        connectivity_group_rows,
         node_breaker_rows,
         switch_detail_rows,
         connectivity_node_rows,
         diagram_object_rows,
         diagram_point_rows,
-        split_bus_stub_elements,
         dy_model_specs,
     ))
 }
 
-/// Builds the one-row `metadata` table batch using the locked v0.13.0 schema.
+/// Builds the one-row `metadata` batch without advisory or SAL sidecar fields.
 fn build_metadata_batch(row: &MetadataRow<'_>) -> Result<RecordBatch> {
     let schema = Arc::new(metadata_schema());
     let utc_tz: Arc<str> = Arc::from("UTC");
@@ -4303,7 +4259,7 @@ fn build_metadata_batch(row: &MetadataRow<'_>) -> Result<RecordBatch> {
     let mut planning_b = BooleanBuilder::new();
     let mut source_case_id_b = StringDictionaryBuilder::<Int32Type>::new();
     let mut snapshot_timestamp_utc_b =
-        TimestampMicrosecondBuilder::with_capacity(1).with_timezone(utc_tz.clone());
+        TimestampMicrosecondBuilder::with_capacity(1).with_timezone(utc_tz);
     let mut case_fingerprint_b = StringBuilder::new();
     let mut validation_mode_b = StringDictionaryBuilder::<Int32Type>::new();
     // v0.8.4 builders
@@ -4333,26 +4289,8 @@ fn build_metadata_batch(row: &MetadataRow<'_>) -> Result<RecordBatch> {
         DataType::List(field) => field,
         _ => Arc::new(Field::new("item", DataType::Utf8, false)),
     });
-    // v0.9.0 builders
-    let mut hour_ahead_uncertainty_band_b = Float64Builder::new();
-    let mut commitment_source_b = StringBuilder::new();
-    let mut solver_q_limit_infeasible_count_b = Int32Builder::new();
-    let mut pv_to_pq_switch_count_b = Int32Builder::new();
-    let mut real_time_discovery_b = BooleanBuilder::new();
     let mut default_shunt_control_mode_b = StringDictionaryBuilder::<Int32Type>::new();
     let mut computational_load_mode_b = BooleanBuilder::new();
-    // v0.13.0 baseline provenance builders (nullable; null in standard CIM exports)
-    let mut baseline_source_case_id_b = StringBuilder::new();
-    let mut original_model_version_b = StringBuilder::new();
-    let mut target_baseline_version_b = StringBuilder::new();
-    let mut is_sal_enhanced_b = BooleanBuilder::new();
-    let mut sal_enhancement_timestamp_b =
-        TimestampMicrosecondBuilder::with_capacity(1).with_timezone(utc_tz);
-    let mut cim_model_version_used_b = StringBuilder::new();
-    let mut planning_ready_b = BooleanBuilder::new();
-    let mut upgrade_summary_b = StringBuilder::new();
-    let mut convergence_time_ms_b = Float64Builder::new();
-    let mut convergence_iterations_b = Int32Builder::new();
 
     base_mva_b.append_value(row.base_mva);
     frequency_b.append_value(row.frequency_hz);
@@ -4373,13 +4311,13 @@ fn build_metadata_batch(row: &MetadataRow<'_>) -> Result<RecordBatch> {
         None => source_identity_scheme_b.append_null(),
     }
     study_name_b.append(row.study_name.as_ref())?;
-    timestamp_b.append_value(timestamp_micros_from_rfc3339(row.timestamp_utc.as_ref()));
+    timestamp_b.append_value(timestamp_micros_from_rfc3339(row.timestamp_utc.as_ref())?);
     raptrix_version_b.append_value(row.raptrix_version.as_ref());
     planning_b.append_value(row.is_planning_case);
     source_case_id_b.append(row.source_case_id.as_ref())?;
     snapshot_timestamp_utc_b.append_value(timestamp_micros_from_rfc3339(
         row.snapshot_timestamp_utc.as_ref(),
-    ));
+    )?);
     case_fingerprint_b.append_value(row.case_fingerprint.as_ref());
     validation_mode_b.append(row.validation_mode.as_ref())?;
     // v0.8.4
@@ -4439,12 +4377,6 @@ fn build_metadata_batch(row: &MetadataRow<'_>) -> Result<RecordBatch> {
         scenario_tags_b.values().append_value(tag.as_ref());
     }
     scenario_tags_b.append(true);
-    // v0.9.0 — all nullable; null in standard planning files
-    hour_ahead_uncertainty_band_b.append_null();
-    commitment_source_b.append_null();
-    solver_q_limit_infeasible_count_b.append_null();
-    pv_to_pq_switch_count_b.append_null();
-    real_time_discovery_b.append_null();
     match &row.default_shunt_control_mode {
         Some(v) => {
             default_shunt_control_mode_b.append(v.as_ref())?;
@@ -4455,17 +4387,6 @@ fn build_metadata_batch(row: &MetadataRow<'_>) -> Result<RecordBatch> {
         Some(v) => computational_load_mode_b.append_value(v),
         None => computational_load_mode_b.append_null(),
     }
-    // v0.13.0 baseline provenance — null in standard CIM exports
-    baseline_source_case_id_b.append_null();
-    original_model_version_b.append_null();
-    target_baseline_version_b.append_null();
-    is_sal_enhanced_b.append_null();
-    sal_enhancement_timestamp_b.append_null();
-    cim_model_version_used_b.append_null();
-    planning_ready_b.append_null();
-    upgrade_summary_b.append_null();
-    convergence_time_ms_b.append_null();
-    convergence_iterations_b.append_null();
 
     let custom_metadata_type = schema
         .field_with_name("custom_metadata")
@@ -4507,25 +4428,10 @@ fn build_metadata_batch(row: &MetadataRow<'_>) -> Result<RecordBatch> {
         Arc::new(has_multi_terminal_dc_b.finish()) as ArrayRef,
         Arc::new(study_purpose_b.finish()) as ArrayRef,
         Arc::new(scenario_tags_b.finish()) as ArrayRef,
-        // v0.9.0
-        Arc::new(hour_ahead_uncertainty_band_b.finish()) as ArrayRef,
-        Arc::new(commitment_source_b.finish()) as ArrayRef,
-        Arc::new(solver_q_limit_infeasible_count_b.finish()) as ArrayRef,
-        Arc::new(pv_to_pq_switch_count_b.finish()) as ArrayRef,
-        Arc::new(real_time_discovery_b.finish()) as ArrayRef,
+        new_null_array(&DataType::Int32, 1), // solver_q_limit_infeasible_count
+        new_null_array(&DataType::Int32, 1), // pv_to_pq_switch_count
         Arc::new(default_shunt_control_mode_b.finish()) as ArrayRef,
         Arc::new(computational_load_mode_b.finish()) as ArrayRef,
-        // v0.13.0 baseline provenance
-        Arc::new(baseline_source_case_id_b.finish()) as ArrayRef,
-        Arc::new(original_model_version_b.finish()) as ArrayRef,
-        Arc::new(target_baseline_version_b.finish()) as ArrayRef,
-        Arc::new(is_sal_enhanced_b.finish()) as ArrayRef,
-        Arc::new(sal_enhancement_timestamp_b.finish()) as ArrayRef,
-        Arc::new(cim_model_version_used_b.finish()) as ArrayRef,
-        Arc::new(planning_ready_b.finish()) as ArrayRef,
-        Arc::new(upgrade_summary_b.finish()) as ArrayRef,
-        Arc::new(convergence_time_ms_b.finish()) as ArrayRef,
-        Arc::new(convergence_iterations_b.finish()) as ArrayRef,
     ];
 
     RecordBatch::try_new(schema, arrays).context("failed to build metadata record batch")
@@ -4647,7 +4553,7 @@ fn build_branches_batch(rows: &[BranchRow<'_>]) -> Result<RecordBatch> {
     let mut rate_c_b = Float64Builder::new();
     let mut status_b = BooleanBuilder::new();
     let mut owner_id_b = Int32Builder::new();
-    let mut name_b = StringDictionaryBuilder::<UInt32Type>::new();
+    let mut name_b = StringDictionaryBuilder::<Int32Type>::new();
     let mut from_nominal_kv_b = Float64Builder::new();
     let mut to_nominal_kv_b = Float64Builder::new();
     let mut mrid_b = StringBuilder::new();
@@ -4699,29 +4605,14 @@ fn build_branches_batch(rows: &[BranchRow<'_>]) -> Result<RecordBatch> {
         Arc::new(name_b.finish()) as ArrayRef,
         Arc::new(from_nominal_kv_b.finish()) as ArrayRef,
         Arc::new(to_nominal_kv_b.finish()) as ArrayRef,
-        // v0.8.6 additive FACTS columns default to null for CIM exports that do
-        // not currently materialize explicit FACTS rows.
-        new_null_array(schema.field(17).data_type(), rows.len()),
-        new_null_array(schema.field(18).data_type(), rows.len()),
-        new_null_array(schema.field(19).data_type(), rows.len()),
-        new_null_array(schema.field(20).data_type(), rows.len()),
-        new_null_array(schema.field(21).data_type(), rows.len()),
-        new_null_array(schema.field(22).data_type(), rows.len()),
-        new_null_array(schema.field(23).data_type(), rows.len()),
-        new_null_array(schema.field(24).data_type(), rows.len()),
-        new_null_array(schema.field(25).data_type(), rows.len()),
-        new_null_array(schema.field(26).data_type(), rows.len()),
+        new_null_array(&DataType::Int32, rows.len()), // parent_line_id
+        new_null_array(&DataType::Int32, rows.len()), // section_index
         Arc::new(mrid_b.finish()) as ArrayRef,
-        // v0.14.1 membership: converters do not invent BES/secured from kV.
-        new_null_array(schema.field(28).data_type(), rows.len()),
-        new_null_array(schema.field(29).data_type(), rows.len()),
-        new_null_array(schema.field(30).data_type(), rows.len()),
-        new_null_array(schema.field(31).data_type(), rows.len()),
-        // v0.14.4: CIM has no per-end GI/BI/GJ/BJ. Charging stays on b_shunt.
-        new_null_array(schema.field(32).data_type(), rows.len()),
-        new_null_array(schema.field(33).data_type(), rows.len()),
-        new_null_array(schema.field(34).data_type(), rows.len()),
-        new_null_array(schema.field(35).data_type(), rows.len()),
+        // ACLineSegment.bch is total charging, not a pair of end shunts.
+        new_null_array(&DataType::Float64, rows.len()), // g_from
+        new_null_array(&DataType::Float64, rows.len()), // b_from
+        new_null_array(&DataType::Float64, rows.len()), // g_to
+        new_null_array(&DataType::Float64, rows.len()), // b_to
     ];
 
     RecordBatch::try_new(schema, arrays).context("failed to build branches record batch")
@@ -4889,7 +4780,7 @@ fn build_generators_batch(rows: &[GenRow<'_>], _base_mva: f64) -> Result<RecordB
 /// Builds the `loads` table batch from EQ `EnergyConsumer` joins.
 ///
 /// Tenet 1: preserves borrowed IDs until Arrow append points.
-/// Tenet 2: writes exact locked v0.5 `loads` schema ordering.
+/// Tenet 2: writes the locked `loads` schema ordering.
 fn build_loads_batch(rows: &[LoadRow<'_>], base_mva: f64) -> Result<RecordBatch> {
     let schema = Arc::new(loads_schema());
 
@@ -4902,7 +4793,7 @@ fn build_loads_batch(rows: &[LoadRow<'_>], base_mva: f64) -> Result<RecordBatch>
     let mut q_i_pu_b = Float64Builder::new();
     let mut p_y_pu_b = Float64Builder::new();
     let mut q_y_pu_b = Float64Builder::new();
-    let mut name_b = StringDictionaryBuilder::<UInt32Type>::new();
+    let mut name_b = StringDictionaryBuilder::<Int32Type>::new();
 
     for row in rows {
         bus_id_b.append_value(row.bus_id);
@@ -4938,7 +4829,7 @@ fn build_loads_batch(rows: &[LoadRow<'_>], base_mva: f64) -> Result<RecordBatch>
 
 /// Builds the `transformers_2w` table batch from resolved EQ transformer rows.
 ///
-/// Tenet 2: preserves exact v0.5 schema ordering and primitive types.
+/// Tenet 2: preserves schema ordering and primitive types.
 fn build_transformers_2w_batch(rows: &[Transformer2WRow<'_>]) -> Result<RecordBatch> {
     let schema = Arc::new(transformers_2w_schema());
 
@@ -4961,7 +4852,7 @@ fn build_transformers_2w_batch(rows: &[Transformer2WRow<'_>]) -> Result<RecordBa
     let mut rate_b_b = Float64Builder::new();
     let mut rate_c_b = Float64Builder::new();
     let mut status_b = BooleanBuilder::new();
-    let mut name_b = StringDictionaryBuilder::<UInt32Type>::new();
+    let mut name_b = StringDictionaryBuilder::<Int32Type>::new();
     let mut from_nominal_kv_b = Float64Builder::new();
     let mut to_nominal_kv_b = Float64Builder::new();
     let mut mrid_b = StringBuilder::new();
@@ -5020,10 +4911,6 @@ fn build_transformers_2w_batch(rows: &[Transformer2WRow<'_>]) -> Result<RecordBa
         Arc::new(from_nominal_kv_b.finish()) as ArrayRef,
         Arc::new(to_nominal_kv_b.finish()) as ArrayRef,
         Arc::new(mrid_b.finish()) as ArrayRef,
-        new_null_array(schema.field(23).data_type(), rows.len()),
-        new_null_array(schema.field(24).data_type(), rows.len()),
-        new_null_array(schema.field(25).data_type(), rows.len()),
-        new_null_array(schema.field(26).data_type(), rows.len()),
     ];
     // v0.14.2 tap control: CIM path does not invent RAW COD/RMA/RMI/NTP.
     arrays.extend(null_tap_control_arrays(rows.len()));
@@ -5033,7 +4920,7 @@ fn build_transformers_2w_batch(rows: &[Transformer2WRow<'_>]) -> Result<RecordBa
 
 /// Builds the `transformers_3w` table batch from resolved EQ transformer rows.
 ///
-/// Tenet 2: preserves exact v0.5 schema ordering and primitive types.
+/// Tenet 2: preserves schema ordering and primitive types.
 fn build_transformers_3w_batch(rows: &[Transformer3WRow<'_>]) -> Result<RecordBatch> {
     let schema = Arc::new(transformers_3w_schema());
 
@@ -5057,7 +4944,7 @@ fn build_transformers_3w_batch(rows: &[Transformer3WRow<'_>]) -> Result<RecordBa
     let mut rate_b_b = Float64Builder::new();
     let mut rate_c_b = Float64Builder::new();
     let mut status_b = BooleanBuilder::new();
-    let mut name_b = StringDictionaryBuilder::<UInt32Type>::new();
+    let mut name_b = StringDictionaryBuilder::<Int32Type>::new();
     let mut nominal_kv_h_b = Float64Builder::new();
     let mut nominal_kv_m_b = Float64Builder::new();
     let mut nominal_kv_l_b = Float64Builder::new();
@@ -5121,10 +5008,6 @@ fn build_transformers_3w_batch(rows: &[Transformer3WRow<'_>]) -> Result<RecordBa
         Arc::new(nominal_kv_m_b.finish()) as ArrayRef,
         Arc::new(nominal_kv_l_b.finish()) as ArrayRef,
         Arc::new(mrid_b.finish()) as ArrayRef,
-        new_null_array(schema.field(25).data_type(), rows.len()),
-        new_null_array(schema.field(26).data_type(), rows.len()),
-        new_null_array(schema.field(27).data_type(), rows.len()),
-        new_null_array(schema.field(28).data_type(), rows.len()),
     ];
     // v0.14.2 tap control (winding H / COD1 only). CIM path leaves null.
     arrays.extend(null_tap_control_arrays(rows.len()));
@@ -5245,7 +5128,7 @@ fn build_fixed_shunts_batch(rows: &[FixedShuntRow<'_>], base_mva: f64) -> Result
 /// Builds the `switched_shunts` table batch from `SvShuntCompensator` joins.
 ///
 /// Tenet 1: appends list values directly from parsed row vectors.
-/// Tenet 2: preserves locked v0.5 switched_shunts schema ordering and types.
+/// Parent and bank dictionaries are independent; the decoded ID is the join key.
 fn build_switched_shunts_batch(rows: &[SwitchedShuntRow]) -> Result<RecordBatch> {
     let schema = Arc::new(switched_shunts_schema());
 
@@ -5261,6 +5144,7 @@ fn build_switched_shunts_batch(rows: &[SwitchedShuntRow]) -> Result<RecordBatch>
     let mut current_step_b = Int32Builder::new();
     let mut b_init_pu_b = Float64Builder::new();
     let mut shunt_id_b = StringDictionaryBuilder::<Int32Type>::new();
+    let mut mrid_b = StringBuilder::new();
 
     for row in rows {
         bus_id_b.append_value(row.bus_id);
@@ -5275,15 +5159,9 @@ fn build_switched_shunts_batch(rows: &[SwitchedShuntRow]) -> Result<RecordBatch>
 
         current_step_b.append_value(row.current_step.max(0));
         b_init_pu_b.append_value(row.b_init_pu);
-        match row.shunt_id.as_deref() {
-            Some(id) => {
-                shunt_id_b.append(id)?;
-            }
-            None => shunt_id_b.append_null(),
-        }
+        shunt_id_b.append(row.shunt_id.as_ref())?;
+        mrid_b.append_option(row.mrid.as_deref());
     }
-
-    let mrid_arr = new_null_array(&DataType::Utf8, rows.len());
 
     let mut arrays: Vec<ArrayRef> = vec![
         Arc::new(bus_id_b.finish()) as ArrayRef,
@@ -5294,7 +5172,7 @@ fn build_switched_shunts_batch(rows: &[SwitchedShuntRow]) -> Result<RecordBatch>
         Arc::new(current_step_b.finish()) as ArrayRef,
         Arc::new(b_init_pu_b.finish()) as ArrayRef,
         Arc::new(shunt_id_b.finish()) as ArrayRef,
-        mrid_arr,
+        Arc::new(mrid_b.finish()) as ArrayRef,
     ];
     // v0.14.3 shunt control: CIM path does not invent PSS/E MODSW / SWREG.
     arrays.extend(null_shunt_control_arrays(rows.len()));
@@ -5308,14 +5186,14 @@ fn build_switched_shunt_banks_batch(
 ) -> Result<RecordBatch> {
     let schema = Arc::new(switched_shunt_banks_schema());
 
-    let mut shunt_id_b = Int32Builder::new();
+    let mut shunt_id_b = StringDictionaryBuilder::<Int32Type>::new();
     let mut bank_id_b = Int32Builder::new();
     let mut b_mvar_b = Float64Builder::new();
     let mut status_b = BooleanBuilder::new();
     let mut step_b = Int32Builder::new();
 
     for row in rows {
-        shunt_id_b.append_value(row.shunt_id);
+        shunt_id_b.append(row.shunt_id.as_ref())?;
         bank_id_b.append_value(row.bank_id);
         b_mvar_b.append_value(row.b_pu * base_mva);
         status_b.append_value(row.status);
@@ -5349,16 +5227,16 @@ fn build_connectivity_groups_batch(rows: &[ConnectivityGroupRow<'_>]) -> Result<
 
     for row in rows {
         topological_bus_id_b.append_value(row.topological_bus_id);
-        topological_node_mrid_b.append(row.topological_node_mrid.as_ref())?;
+        topological_node_mrid_b.append(row.topological_node_mrid)?;
 
         for connectivity_node_mrid in &row.connectivity_node_mrids {
             connectivity_node_mrids_b
                 .values()
-                .append_value(connectivity_node_mrid.as_ref());
+                .append_value(*connectivity_node_mrid);
         }
         connectivity_node_mrids_b.append(true);
 
-        connectivity_count_b.append_value(row.connectivity_count);
+        connectivity_count_b.append_value(i32::try_from(row.connectivity_node_mrids.len())?);
     }
 
     let arrays: Vec<ArrayRef> = vec![
@@ -5446,7 +5324,7 @@ fn build_switch_detail_batch(rows: &[SwitchDetailRow<'_>]) -> Result<RecordBatch
     let schema = Arc::new(switch_detail_schema());
 
     let mut switch_id_b = StringDictionaryBuilder::<Int32Type>::new();
-    let mut name_b = StringDictionaryBuilder::<UInt32Type>::new();
+    let mut name_b = StringDictionaryBuilder::<Int32Type>::new();
     let mut switch_type_b = StringDictionaryBuilder::<Int32Type>::new();
     let mut is_open_b = BooleanBuilder::new();
     let mut normal_open_b = BooleanBuilder::new();
@@ -5709,10 +5587,9 @@ mod tests {
     use anyhow::{Context, Result};
     use arrow::array::{
         Array, DictionaryArray, Float64Array, Int32Array, ListArray, MapArray, StringArray,
-        StructArray,
+        StructArray, TimestampMicrosecondArray,
     };
-    use arrow::datatypes::Schema;
-    use arrow::datatypes::{Int32Type, UInt32Type};
+    use arrow::datatypes::{Int32Type, Schema};
 
     use crate::arrow_schema::{
         BRANDING, SCHEMA_VERSION, all_table_schemas, branches_schema, buses_schema,
@@ -5863,12 +5740,26 @@ mod tests {
 
         let summary = summarize_rpf(&output_path)?;
         assert!(summary.has_all_canonical_tables);
-        assert_eq!(summary.tables.len(), all_table_schemas().len() + 1);
-        assert_eq!(summary.total_batches, all_table_schemas().len() + 1);
+        assert_eq!(summary.canonical_table_count, 19);
+        assert_eq!(summary.tables.len(), 19);
+        assert_eq!(summary.total_batches, 19);
         assert_eq!(summary.table_rows("branches"), Some(2));
         assert_eq!(summary.table_rows("buses"), Some(4));
         assert_eq!(summary.table_rows("dc_converters"), Some(0));
 
+        Ok(())
+    }
+
+    #[test]
+    fn shunt_ids_count_all_parents_per_bus_and_reject_collisions() -> Result<()> {
+        let mut ids = super::ShuntIds::default();
+        assert_eq!(ids.assign(7, Some(" 001 "))?.as_ref(), "001");
+        assert_eq!(ids.assign(9, None)?.as_ref(), "9_shunt_1");
+        assert_eq!(ids.assign(7, Some("  "))?.as_ref(), "7_shunt_2");
+        assert!(ids.assign(10, Some("001")).is_err());
+        assert!(ids.assign(11, Some("7_shunt_2")).is_err());
+        ids.assign(7, Some("9_shunt_2"))?;
+        assert!(ids.assign(9, None).is_err());
         Ok(())
     }
 
@@ -5896,48 +5787,91 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "skeleton test for incremental .rpf IPC validation"]
-    fn write_complete_rpf_skeleton() -> Result<()> {
+    fn write_complete_rpf_matches_canonical_wire_layout() -> Result<()> {
         let tmp_dir = std::env::temp_dir().join("raptrix_rpf_writer_tests");
         fs::create_dir_all(&tmp_dir)?;
 
         let eq_path = tmp_dir.join("minimal_eq.xml");
-        fs::write(
-            &eq_path,
-            r##"<rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#" xmlns:cim="http://iec.ch/TC57/2013/CIM-schema-cim16#">
-        <cim:ACLineSegment rdf:ID="L1"><IdentifiedObject.name>Line 1</IdentifiedObject.name><ACLineSegment.r>0.01</ACLineSegment.r><ACLineSegment.x>0.05</ACLineSegment.x></cim:ACLineSegment>
-        <cim:Terminal rdf:ID="T1"><Terminal.ConductingEquipment rdf:resource="#L1"/><Terminal.ConnectivityNode rdf:resource="#N1"/><ACDCTerminal.sequenceNumber>1</ACDCTerminal.sequenceNumber></cim:Terminal>
-        <cim:Terminal rdf:ID="T2"><Terminal.ConductingEquipment rdf:resource="#L1"/><Terminal.ConnectivityNode rdf:resource="#N2"/><ACDCTerminal.sequenceNumber>2</ACDCTerminal.sequenceNumber></cim:Terminal>
-    </rdf:RDF>"##,
-        )?;
+        fs::write(&eq_path, generate_eq_fixture_branch_count(1))?;
 
         let output_path = tmp_dir.join("case.rpf");
         let eq_path_str = eq_path.to_string_lossy().into_owned();
         let output_path_str = output_path.to_string_lossy().into_owned();
 
-        write_complete_rpf(&[&eq_path_str], &output_path_str)?;
+        let summary = write_complete_rpf_with_options(
+            &[&eq_path_str],
+            &output_path_str,
+            &WriteOptions {
+                timestamp_utc: Some("1970-01-01T01:00:00.123456+01:00".to_owned()),
+                emit_remedial_action_schemes: true,
+                emit_computational_load_profiles: true,
+                emit_node_breaker_detail: true,
+                ..Default::default()
+            },
+        )?;
 
         let tables = read_rpf_tables(&output_path)?;
-        assert_eq!(tables.len(), all_table_schemas().len() + 1);
+        assert_eq!(summary.tables_emitted, 19);
+        assert_eq!(tables.len(), 19);
+        assert_eq!(tables[18].0, "dc_converters");
+        assert_eq!(tables[18].1.num_rows(), 0);
 
-        let mut expected_table_names: Vec<String> = all_table_schemas()
+        let expected_table_names: Vec<String> = all_table_schemas()
             .into_iter()
             .map(|(name, _)| name.to_string())
             .collect();
-        expected_table_names.push("dc_converters".to_string());
         let actual_table_names: Vec<String> = tables.iter().map(|(name, _)| name.clone()).collect();
         assert_eq!(actual_table_names, expected_table_names);
 
         // Spot-check metadata segment and required file metadata keys.
         assert_schema_shape_matches(tables[0].1.schema().as_ref(), &metadata_schema());
-        let schema_ref = tables[0].1.schema();
-        let meta = schema_ref.metadata();
+        let meta = rpf_file_metadata(&output_path)?;
+        assert_eq!(
+            meta.get("rpf.rows.dc_converters").map(String::as_str),
+            Some("0")
+        );
+        for feature in [
+            "dc_converters",
+            "connectivity_groups",
+            "node_breaker",
+            "remedial_action_schemes",
+            "computational_load_profiles",
+            "contingency_outcomes",
+            "sal_provenance",
+            "facility_memberships",
+            "model_upgrade_audit",
+            "scenario_context",
+        ] {
+            assert!(!meta.contains_key(&format!("raptrix.features.{feature}")));
+        }
         assert_eq!(meta.get("raptrix.branding"), Some(&BRANDING.to_string()));
         assert_eq!(
             meta.get("raptrix.version"),
             Some(&SCHEMA_VERSION.to_string())
         );
         assert_eq!(meta.get("rpf_version"), Some(&SCHEMA_VERSION.to_string()));
+        let metadata = &tables[0].1;
+        for name in ["timestamp_utc", "snapshot_timestamp_utc"] {
+            let timestamp = metadata
+                .column_by_name(name)
+                .unwrap()
+                .as_any()
+                .downcast_ref::<TimestampMicrosecondArray>()
+                .unwrap();
+            assert_eq!(timestamp.value(0), 123456);
+        }
+        for name in ["solver_q_limit_infeasible_count", "pv_to_pq_switch_count"] {
+            assert!(metadata.column_by_name(name).unwrap().is_null(0));
+        }
+        for name in [
+            "baseline_source_case_id",
+            "convergence_iterations",
+            "hour_ahead_uncertainty_band",
+            "commitment_source",
+            "real_time_discovery",
+        ] {
+            assert!(metadata.column_by_name(name).is_none());
+        }
 
         assert_schema_shape_matches(tables[1].1.schema().as_ref(), &buses_schema());
         assert_schema_shape_matches(tables[2].1.schema().as_ref(), &branches_schema());
@@ -5990,8 +5924,54 @@ mod tests {
         assert_eq!(to_bus_id.value(0), 2);
         assert!((r.value(0) - 0.01).abs() < 1e-12);
         assert!((x.value(0) - 0.05).abs() < 1e-12);
+        let charging = branches_batch
+            .column_by_name("b_shunt")
+            .unwrap()
+            .as_any()
+            .downcast_ref::<Float64Array>()
+            .unwrap();
+        assert_eq!(charging.value(0), 0.001);
+        for name in [
+            "parent_line_id",
+            "section_index",
+            "g_from",
+            "b_from",
+            "g_to",
+            "b_to",
+        ] {
+            assert!(branches_batch.column_by_name(name).unwrap().is_null(0));
+        }
+        let mrid = branches_batch
+            .column_by_name("mrid")
+            .unwrap()
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .unwrap();
+        assert_eq!(mrid.value(0), "Line0");
+        for name in ["device_type", "control_mode", "facts_params"] {
+            assert!(branches_batch.column_by_name(name).is_none());
+        }
+        for (name, batch) in &tables {
+            if matches!(
+                name.as_str(),
+                "branches" | "loads" | "transformers_2w" | "transformers_3w"
+            ) {
+                assert!(
+                    batch
+                        .column_by_name("name")
+                        .unwrap()
+                        .as_any()
+                        .is::<DictionaryArray<Int32Type>>()
+                );
+            }
+            for flag in ["is_secured", "is_bes", "is_bps", "is_bptf"] {
+                assert!(batch.column_by_name(flag).is_none());
+            }
+        }
 
         let contingencies_batch = &tables[15].1;
+        assert_eq!(contingencies_batch.num_columns(), 4);
+        assert!(contingencies_batch.column_by_name("risk_score").is_none());
         assert!(
             contingencies_batch.num_rows() >= 1,
             "expected at least one contingency row"
@@ -6084,7 +6064,7 @@ mod tests {
             .map(|(_, batch)| batch)
             .context("expected branches batch in perf round-trip output")?;
 
-        assert_eq!(tables.len(), all_table_schemas().len() + 1);
+        assert_eq!(tables.len(), all_table_schemas().len());
         assert_eq!(branches_batch.num_rows(), branch_count);
 
         println!("RPF write: {} branches in {} ms", branch_count, write_ms,);
@@ -6134,7 +6114,7 @@ mod tests {
             .map(|(_, batch)| batch)
             .context("expected branches batch in 10k perf round-trip output")?;
 
-        assert_eq!(tables.len(), all_table_schemas().len() + 1);
+        assert_eq!(tables.len(), all_table_schemas().len());
         assert_eq!(branches_batch.num_rows(), branch_count);
 
         println!(
@@ -6502,7 +6482,7 @@ mod tests {
         let branch_names = branches_batch
             .column(14)
             .as_any()
-            .downcast_ref::<DictionaryArray<UInt32Type>>()
+            .downcast_ref::<DictionaryArray<Int32Type>>()
             .context("branches.name should be dictionary-encoded UTF8")?;
         let branch_values = branch_names
             .values()
@@ -7082,18 +7062,19 @@ mod tests {
         Ok(())
     }
 
-    fn assert_v014_contingencies(path: &std::path::Path) -> Result<()> {
+    fn assert_planning_contingencies(path: &std::path::Path) -> Result<()> {
         let tables = read_rpf_tables(path)?;
         let conting = tables
             .iter()
             .find(|(n, _)| n == "contingencies")
             .map(|(_, b)| b)
             .with_context(|| format!("{} missing contingencies", path.display()))?;
-        assert_eq!(
-            conting.schema().fields().len(),
-            10,
-            "{} contingencies must be the v0.14 10-column shape",
-            path.display()
+        assert_schema_shape_matches(conting.schema().as_ref(), &contingencies_schema());
+        assert_eq!(conting.num_columns(), 4);
+        assert!(
+            !tables
+                .iter()
+                .any(|(name, _)| name == "contingency_outcomes")
         );
         Ok(())
     }
@@ -7133,7 +7114,7 @@ mod tests {
         let generated_eq_str = generated_eq.to_string_lossy().into_owned();
         let generated_rpf_str = generated_rpf.to_string_lossy().into_owned();
         write_complete_rpf(&[&generated_eq_str], &generated_rpf_str)?;
-        assert_v014_contingencies(&generated_rpf)?;
+        assert_planning_contingencies(&generated_rpf)?;
         assert_cim_tap_control_all_null(&generated_rpf)?;
 
         let cases = [
@@ -7149,21 +7130,16 @@ mod tests {
             ),
         ];
         for (eq_name, out_name, inputs) in cases {
-            let eq = fixtures.join(eq_name);
-            if !eq.exists() {
-                continue;
-            }
             let input_paths: Vec<String> = inputs
                 .iter()
                 .map(|name| fixtures.join(name).to_string_lossy().into_owned())
-                .filter(|p| PathBuf::from(p).exists())
                 .collect();
             let out = fixtures.join(out_name);
             let out_str = out.to_string_lossy().into_owned();
             let refs: Vec<&str> = input_paths.iter().map(String::as_str).collect();
             write_complete_rpf(&refs, &out_str)
                 .with_context(|| format!("convert {eq_name} -> {out_name}"))?;
-            assert_v014_contingencies(&out)?;
+            assert_planning_contingencies(&out)?;
             assert_cim_tap_control_all_null(&out)?;
         }
         Ok(())

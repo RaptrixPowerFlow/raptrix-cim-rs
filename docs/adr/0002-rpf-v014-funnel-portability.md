@@ -5,6 +5,8 @@ Copyright (c) 2026 Raptrix Power
 
 # ADR 0002: RPF v0.14.0 Funnel Portability and Identity Honesty
 
+> Historical decision for v0.14.0. The [v0.14.7 contract](../schema-contract.md) supersedes sections 2.3 and 2.5: earlier files require re-emission, and analysis now lives in `contingency_outcomes`, never in `contingencies`.
+
 - **Status**: Accepted
 - **Target contract**: RPF v0.14.0 (MINOR — additive columns + one optional table)
 - **Scope**: `raptrix-cim-rs` / `raptrix-cim-arrow` wire contract and authoring builders.

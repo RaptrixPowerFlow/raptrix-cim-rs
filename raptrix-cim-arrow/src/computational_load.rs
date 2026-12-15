@@ -10,11 +10,11 @@ use std::sync::Arc;
 use anyhow::{Context, Result, bail};
 use arrow::array::{
     Array, ArrayRef, BooleanArray, BooleanBuilder, Float32Array, Float32Builder, Float64Array,
-    Float64Builder, Int32Array, Int32Builder, Int64Array, Int64Builder, ListBuilder, MapBuilder,
-    MapFieldNames, RecordBatch, StringArray, StringBuilder, StringDictionaryBuilder, StructBuilder,
+    Float64Builder, Int32Array, Int32Builder, ListBuilder, MapBuilder, MapFieldNames, RecordBatch,
+    StringArray, StringBuilder, StringDictionaryBuilder, StructBuilder, TimestampMicrosecondArray,
     TimestampMicrosecondBuilder, UInt8Array, UInt8Builder,
 };
-use arrow::datatypes::{DataType, Field, Int32Type, TimeUnit};
+use arrow::datatypes::{DataType, Field, Int32Type};
 
 use crate::schema::{
     KNOWN_ENVELOPE_PRESETS, METADATA_KEY_COMPUTATIONAL_LOAD_MODE, PROTECTION_SETTINGS_SOURCES,
@@ -188,8 +188,8 @@ pub struct ComputationalLoadProfileRow {
     pub multi_sag_window_s: Option<f64>,
     /// Open preset tag. See [`KNOWN_ENVELOPE_PRESETS`]. No curve is stored here.
     pub envelope_preset: Option<String>,
-    /// Unix seconds when the model was last verified.
-    pub model_verified_unix: Option<i64>,
+    /// UTC microseconds since the Unix epoch; convert source seconds at ingestion.
+    pub model_verified_utc: Option<i64>,
     /// True when a qualified change is pending and the site is not treated as verified.
     pub qualified_change_pending: Option<bool>,
 }
@@ -274,13 +274,6 @@ fn append_optional_f64(builder: &mut Float64Builder, value: Option<f64>) {
 }
 
 fn append_optional_u8(builder: &mut UInt8Builder, value: Option<u8>) {
-    match value {
-        Some(v) => builder.append_value(v),
-        None => builder.append_null(),
-    }
-}
-
-fn append_optional_i64(builder: &mut Int64Builder, value: Option<i64>) {
     match value {
         Some(v) => builder.append_value(v),
         None => builder.append_null(),
@@ -459,7 +452,6 @@ pub fn build_computational_load_profiles_batch(
         DataType::Struct(voltage_transfer_curve_element_fields().into()),
         false,
     );
-    let utc_tz: Arc<str> = Arc::from("UTC");
 
     let mut bus_id = Int32Builder::with_capacity(n);
     let mut load_id = StringDictionaryBuilder::<Int32Type>::new();
@@ -576,7 +568,7 @@ pub fn build_computational_load_profiles_batch(
     let mut multi_sag_count = UInt8Builder::with_capacity(n);
     let mut multi_sag_window_s = Float64Builder::with_capacity(n);
     let mut envelope_preset = StringBuilder::with_capacity(n, n * 24);
-    let mut model_verified_unix = Int64Builder::with_capacity(n);
+    let mut model_verified_utc = TimestampMicrosecondBuilder::with_capacity(n).with_timezone("UTC");
     let mut qualified_change_pending = BooleanBuilder::with_capacity(n);
 
     for row in rows {
@@ -822,17 +814,9 @@ pub fn build_computational_load_profiles_batch(
                     b.field_builder::<StringBuilder>(1).expect("profile_id"),
                     ps.profile_id.as_deref(),
                 );
-                {
-                    let ts = b
-                        .field_builder::<TimestampMicrosecondBuilder>(2)
-                        .expect("effective_date");
-                    // Ensure timezone metadata matches schema (UTC).
-                    let _ = utc_tz.clone();
-                    match ps.effective_date_us {
-                        Some(us) => ts.append_value(us),
-                        None => ts.append_null(),
-                    }
-                }
+                b.field_builder::<TimestampMicrosecondBuilder>(2)
+                    .expect("effective_date")
+                    .append_option(ps.effective_date_us);
                 Ok(())
             },
         )?;
@@ -903,13 +887,9 @@ pub fn build_computational_load_profiles_batch(
         append_optional_u8(&mut multi_sag_count, row.multi_sag_count);
         append_optional_f64(&mut multi_sag_window_s, row.multi_sag_window_s);
         append_optional_utf8(&mut envelope_preset, row.envelope_preset.as_deref());
-        append_optional_i64(&mut model_verified_unix, row.model_verified_unix);
+        model_verified_utc.append_option(row.model_verified_utc);
         append_optional_bool(&mut qualified_change_pending, row.qualified_change_pending);
     }
-
-    // Rebuild timestamp column with timezone if StructBuilder did not attach it.
-    let provenance_array = provenance.finish();
-    let provenance_array = ensure_provenance_tz(provenance_array, &utc_tz)?;
 
     RecordBatch::try_new(
         schema,
@@ -945,7 +925,7 @@ pub fn build_computational_load_profiles_batch(
             Arc::new(disturbance.finish()),
             Arc::new(reconnection_params.finish()),
             Arc::new(voltage_measurement.finish()),
-            provenance_array,
+            Arc::new(provenance.finish()),
             Arc::new(frequency_curve.finish()),
             Arc::new(finish_requirement(
                 voltage_bands,
@@ -958,7 +938,7 @@ pub fn build_computational_load_profiles_batch(
             Arc::new(multi_sag_count.finish()),
             Arc::new(multi_sag_window_s.finish()),
             Arc::new(envelope_preset.finish()),
-            Arc::new(model_verified_unix.finish()),
+            Arc::new(model_verified_utc.finish()),
             Arc::new(qualified_change_pending.finish()),
         ],
     )
@@ -1049,67 +1029,18 @@ impl BandEnds for RideThroughFrequencyBand {
     }
 }
 
-fn ensure_provenance_tz(array: arrow::array::StructArray, utc_tz: &Arc<str>) -> Result<ArrayRef> {
-    use arrow::array::StructArray;
-    use arrow::datatypes::Fields;
-
-    let fields = array.fields().clone();
-    let columns = array.columns().to_vec();
-    let validity = array.nulls().cloned();
-
-    // If effective_date already has UTC tz, return as-is.
-    if let DataType::Struct(fs) = array.data_type() {
-        if let Some(f) = fs.iter().find(|f| f.name() == "effective_date") {
-            if matches!(
-                f.data_type(),
-                DataType::Timestamp(TimeUnit::Microsecond, Some(tz)) if tz.as_ref() == utc_tz.as_ref()
-            ) {
-                return Ok(Arc::new(array));
-            }
-        }
-    }
-
-    let mut new_fields = Vec::with_capacity(fields.len());
-    let mut new_cols = Vec::with_capacity(columns.len());
-    for (field, col) in fields.iter().zip(columns.into_iter()) {
-        if field.name() == "effective_date" {
-            let ts = col
-                .as_any()
-                .downcast_ref::<arrow::array::TimestampMicrosecondArray>()
-                .context("effective_date timestamp")?;
-            let rebuilt = ts.clone().with_timezone(utc_tz.clone());
-            new_fields.push(Arc::new(Field::new(
-                "effective_date",
-                DataType::Timestamp(TimeUnit::Microsecond, Some(utc_tz.clone())),
-                true,
-            )));
-            new_cols.push(Arc::new(rebuilt) as ArrayRef);
-        } else {
-            new_fields.push(field.clone());
-            new_cols.push(col);
-        }
-    }
-    let out = StructArray::new(Fields::from(new_fields), new_cols, validity);
-    Ok(Arc::new(out))
-}
-
 /// Set nullable `metadata.computational_load_mode` without disturbing other columns.
 pub fn patch_metadata_computational_load_mode(
     meta: &RecordBatch,
     mode: Option<bool>,
 ) -> Result<RecordBatch> {
     let schema = meta.schema();
-    let idx = schema
-        .index_of(METADATA_KEY_COMPUTATIONAL_LOAD_MODE)
-        .with_context(|| {
-            format!("metadata missing column '{METADATA_KEY_COMPUTATIONAL_LOAD_MODE}'")
-        })?;
-    let n = meta.num_rows();
-    if n == 0 {
-        bail!("cannot patch computational_load_mode on empty metadata table");
+    if schema.fields() != crate::schema::metadata_schema().fields() || meta.num_rows() != 1 {
+        bail!("cannot patch computational_load_mode: expected one canonical metadata row");
     }
+    let idx = schema.index_of(METADATA_KEY_COMPUTATIONAL_LOAD_MODE)?;
     let mut columns: Vec<ArrayRef> = meta.columns().to_vec();
-    columns[idx] = Arc::new(BooleanArray::from(vec![mode; n]));
+    columns[idx] = Arc::new(BooleanArray::from(vec![mode]));
     RecordBatch::try_new(schema, columns).context("patch metadata.computational_load_mode")
 }
 
@@ -1117,21 +1048,12 @@ fn dict_value_at(col: &ArrayRef, row: usize) -> Option<String> {
     if col.is_null(row) {
         return None;
     }
-    match col.data_type() {
-        DataType::Dictionary(_, _) => {
-            let dict = col
-                .as_any()
-                .downcast_ref::<arrow::array::DictionaryArray<Int32Type>>()?;
-            let values = dict.values().as_any().downcast_ref::<StringArray>()?;
-            let key = dict.key(row)?;
-            Some(values.value(key).to_string())
-        }
-        DataType::Utf8 => {
-            let arr = col.as_any().downcast_ref::<StringArray>()?;
-            Some(arr.value(row).to_string())
-        }
-        _ => None,
-    }
+    let dict = col
+        .as_any()
+        .downcast_ref::<arrow::array::DictionaryArray<Int32Type>>()?;
+    let values = dict.values().as_any().downcast_ref::<StringArray>()?;
+    let key = dict.key(row)?;
+    values.is_valid(key).then(|| values.value(key).to_owned())
 }
 
 fn f32_at(col: &ArrayRef, row: usize) -> Option<f32> {
@@ -1160,16 +1082,8 @@ pub fn validate_computational_load_profiles_batch(
     batch: &RecordBatch,
     mode: Option<bool>,
 ) -> Result<()> {
-    let schema = computational_load_profiles_schema();
-    let expected_len = schema.fields().len();
-    let actual_len = batch.schema().fields().len();
-    // v0.14.5 files and in-memory batches omit the eight trailing v0.14.6 columns.
-    // read_rpf_tables pads those columns null before most callers see the batch.
-    if actual_len != expected_len && actual_len != expected_len.saturating_sub(8) {
-        bail!(
-            "computational_load_profiles: expected {expected_len} columns (or {}), got {actual_len}",
-            expected_len.saturating_sub(8)
-        );
+    if batch.schema().fields() != computational_load_profiles_schema().fields() {
+        bail!("computational_load_profiles: expected canonical schema");
     }
 
     let mode_on = mode == Some(true);
@@ -1191,8 +1105,17 @@ pub fn validate_computational_load_profiles_batch(
     let facility_class = batch
         .column_by_name("facility_class")
         .context("facility_class")?;
+    let verified = batch
+        .column_by_name("model_verified_utc")
+        .context("model_verified_utc")?
+        .as_any()
+        .downcast_ref::<TimestampMicrosecondArray>()
+        .context("model_verified_utc must be a UTC microsecond timestamp")?;
 
     for row in 0..batch.num_rows() {
+        if verified.is_valid(row) && verified.value(row) < 0 {
+            bail!("computational_load_profiles row {row}: model_verified_utc must be >= 0");
+        }
         let has_bus = !bus_id.is_null(row);
         let has_load = !load_id.is_null(row);
         if has_bus == has_load {
@@ -1269,7 +1192,7 @@ pub fn validate_computational_load_profiles_batch(
         validate_voltage_measurement_column(batch, row)?;
         validate_provenance_column(batch, row)?;
         validate_ride_through_requirement_column(batch, row)?;
-        validate_v0146_screening_columns(batch, row)?;
+        validate_screening_columns(batch, row)?;
     }
 
     Ok(())
@@ -1664,15 +1587,6 @@ fn u8_at(col: &ArrayRef, row: usize) -> Option<u8> {
         .map(|a| a.value(row))
 }
 
-fn i64_at(col: &ArrayRef, row: usize) -> Option<i64> {
-    if col.is_null(row) {
-        return None;
-    }
-    col.as_any()
-        .downcast_ref::<Int64Array>()
-        .map(|a| a.value(row))
-}
-
 fn utf8_at(col: &ArrayRef, row: usize) -> Option<String> {
     if col.is_null(row) {
         return None;
@@ -1682,7 +1596,7 @@ fn utf8_at(col: &ArrayRef, row: usize) -> Option<String> {
         .map(|a| a.value(row).to_string())
 }
 
-fn validate_v0146_screening_columns(batch: &RecordBatch, row: usize) -> Result<()> {
+fn validate_screening_columns(batch: &RecordBatch, row: usize) -> Result<()> {
     let it_pe = batch
         .column_by_name("it_pe_fraction")
         .and_then(|col| f64_at(col, row));
@@ -1748,13 +1662,6 @@ fn validate_v0146_screening_columns(batch: &RecordBatch, row: usize) -> Result<(
                 bail!(
                     "computational_load_profiles row {row}: envelope_preset must be a non-empty identifier"
                 );
-            }
-        }
-    }
-    if let Some(col) = batch.column_by_name("model_verified_unix") {
-        if let Some(value) = i64_at(col, row) {
-            if value < 0 {
-                bail!("computational_load_profiles row {row}: model_verified_unix must be >= 0");
             }
         }
     }
@@ -1975,7 +1882,7 @@ mod tests {
     }
 
     #[test]
-    fn patch_metadata_computational_load_mode_sets_bool() -> Result<()> {
+    fn metadata_mode_patch_rejects_noncanonical_shape() -> Result<()> {
         use arrow::datatypes::Schema;
 
         let schema = Arc::new(Schema::new(vec![
@@ -1993,29 +1900,15 @@ mod tests {
                 Arc::new(BooleanArray::from(vec![None as Option<bool>])),
             ],
         )?;
-        let patched = patch_metadata_computational_load_mode(&meta, Some(true))?;
-        let idx = patched
-            .schema()
-            .index_of(METADATA_KEY_COMPUTATIONAL_LOAD_MODE)?;
-        let arr = patched
-            .column(idx)
-            .as_any()
-            .downcast_ref::<BooleanArray>()
-            .unwrap();
-        assert!(!arr.is_null(0));
-        assert!(arr.value(0));
-        let cleared = patch_metadata_computational_load_mode(&patched, None)?;
-        let arr = cleared
-            .column(idx)
-            .as_any()
-            .downcast_ref::<BooleanArray>()
-            .unwrap();
-        assert!(arr.is_null(0));
+        assert!(patch_metadata_computational_load_mode(&meta, Some(true)).is_err());
         Ok(())
     }
 
     #[test]
-    fn v0146_screening_fields_round_trip_values() -> Result<()> {
+    fn screening_fields_round_trip_values() -> Result<()> {
+        use arrow::datatypes::TimeUnit;
+        use arrow::ipc::{reader::StreamReader, writer::StreamWriter};
+
         let row = ComputationalLoadProfileRow {
             bus_id: Some(42),
             it_pe_fraction: Some(0.72),
@@ -2024,12 +1917,52 @@ mod tests {
             multi_sag_count: Some(2),
             multi_sag_window_s: Some(10.0),
             envelope_preset: Some("ercot_nogrr_282_2026".into()),
-            model_verified_unix: Some(1_793_491_200),
+            model_verified_utc: Some(1_793_491_200_123_456),
+            protection_settings_provenance: Some(ProtectionSettingsProvenance {
+                effective_date_us: Some(1_793_491_200_000_001),
+                ..Default::default()
+            }),
             qualified_change_pending: Some(false),
             ..Default::default()
         };
-        let batch = build_computational_load_profiles_batch(&[row])?;
+        let batch = build_computational_load_profiles_batch(&[row, sample_row()])?;
+        let mut bytes = Vec::new();
+        {
+            let mut writer = StreamWriter::try_new(&mut bytes, batch.schema().as_ref())?;
+            writer.write(&batch)?;
+            writer.finish()?;
+        }
+        let batch = StreamReader::try_new(bytes.as_slice(), None)?
+            .next()
+            .context("CLP batch")??;
         validate_computational_load_profiles_batch(&batch, Some(true))?;
+        let provenance = batch
+            .column_by_name("protection_settings_provenance")
+            .unwrap()
+            .as_any()
+            .downcast_ref::<arrow::array::StructArray>()
+            .unwrap();
+        for (column, expected) in [
+            (
+                batch.column_by_name("model_verified_utc").unwrap(),
+                1_793_491_200_123_456,
+            ),
+            (
+                provenance.column_by_name("effective_date").unwrap(),
+                1_793_491_200_000_001,
+            ),
+        ] {
+            assert_eq!(
+                column.data_type(),
+                &DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into()))
+            );
+            let ts = column
+                .as_any()
+                .downcast_ref::<TimestampMicrosecondArray>()
+                .unwrap();
+            assert_eq!(ts.value(0), expected);
+            assert!(ts.is_null(1));
+        }
         assert!(is_known_envelope_preset("ercot_nogrr_282_2026"));
         assert!(!is_known_envelope_preset("utility_internal"));
         let preset = batch
@@ -2050,7 +1983,20 @@ mod tests {
     }
 
     #[test]
-    fn v0146_screening_fields_reject_out_of_range() {
+    fn rejects_truncated_or_untyped_verification_columns() -> Result<()> {
+        let batch = build_computational_load_profiles_batch(&[])?;
+        let prefix = batch.project(&(0..batch.num_columns() - 8).collect::<Vec<_>>())?;
+        assert!(validate_computational_load_profiles_batch(&prefix, None).is_err());
+        let mut fields = batch.schema().fields().to_vec();
+        let idx = batch.schema().index_of("model_verified_utc")?;
+        fields[idx] = Arc::new(Field::new("model_verified_utc", DataType::Int64, true));
+        let untyped = RecordBatch::new_empty(Arc::new(arrow::datatypes::Schema::new(fields)));
+        assert!(validate_computational_load_profiles_batch(&untyped, None).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn screening_fields_reject_out_of_range() {
         let cases = [
             ComputationalLoadProfileRow {
                 bus_id: Some(1),
@@ -2081,7 +2027,7 @@ mod tests {
             },
             ComputationalLoadProfileRow {
                 bus_id: Some(1),
-                model_verified_unix: Some(-1),
+                model_verified_utc: Some(-1),
                 ..Default::default()
             },
         ];

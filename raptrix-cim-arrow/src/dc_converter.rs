@@ -2,7 +2,7 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-//! Builders and validation for `dc_converters` (v0.14.4+).
+//! Builders and validation for the required `dc_converters` table.
 //!
 //! `dc_lines_2w.p_setpoint_mw` stays rectifier DC power. `is_meter_end` records
 //! which terminal PSS/E `METER` names and does not move that setpoint.
@@ -21,6 +21,7 @@ use arrow::array::{
 
 use crate::schema::{
     DC_CONVERTER_AC_CONTROLS, DC_CONVERTER_KINDS, DC_CONVERTER_ROLES, dc_converters_schema,
+    dc_lines_2w_schema,
 };
 
 /// One AC terminal of a two-terminal DC line.
@@ -256,14 +257,15 @@ fn line_index(dc_lines: &RecordBatch) -> Result<std::collections::HashMap<i32, L
         if ids.is_null(row) || from.is_null(row) || to.is_null(row) {
             continue;
         }
-        out.insert(
-            ids.value(row),
-            LineEnd {
-                from_bus_id: from.value(row),
-                to_bus_id: to.value(row),
-                converter_type: utf8_at(kind, row).unwrap_or_default(),
-            },
-        );
+        let id = ids.value(row);
+        let line = LineEnd {
+            from_bus_id: from.value(row),
+            to_bus_id: to.value(row),
+            converter_type: utf8_at(kind, row).unwrap_or_default(),
+        };
+        if out.insert(id, line).is_some() {
+            bail!("dc_lines_2w row {row}: duplicate dc_line_id {id}");
+        }
     }
     Ok(out)
 }
@@ -273,6 +275,12 @@ fn line_index(dc_lines: &RecordBatch) -> Result<std::collections::HashMap<i32, L
 /// A line with no converter row is valid (real power only). A null among
 /// `n_bridges`, `ebas_kv`, `tr`, and `tap` is valid and means no Q(V) for that end.
 pub fn validate_dc_converters(dc_lines: &RecordBatch, converters: &RecordBatch) -> Result<()> {
+    if dc_lines.schema().fields() != dc_lines_2w_schema().fields() {
+        bail!("dc_lines_2w: expected canonical schema");
+    }
+    if converters.schema().fields() != dc_converters_schema().fields() {
+        bail!("dc_converters: expected canonical schema");
+    }
     let lines = line_index(dc_lines)?;
     let n = converters.num_rows();
     let dc_line_id = converters
@@ -400,7 +408,6 @@ pub fn validate_dc_converters(dc_lines: &RecordBatch, converters: &RecordBatch) 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::schema::dc_lines_2w_schema;
     use arrow::array::{BooleanArray, Float64Array, Int32Array, StringArray};
 
     fn worked_line() -> RecordBatch {
@@ -487,7 +494,7 @@ mod tests {
     }
 
     #[test]
-    fn worked_example_round_trips_in_a_v0144_file() {
+    fn worked_example_round_trips_without_an_optional_feature() {
         use crate::schema::{TABLE_DC_CONVERTERS, TABLE_DC_LINES_2W, all_table_schemas};
         use crate::{RootWriteOptions, read_rpf_tables, rpf_file_metadata, write_root_rpf};
         use std::collections::HashMap;
@@ -541,12 +548,21 @@ mod tests {
         assert!(!meter.value(0));
         assert!(meter.value(1));
         let meta = rpf_file_metadata(&path).unwrap();
+        assert!(!meta.contains_key("raptrix.features.dc_converters"));
         assert_eq!(
-            meta.get("raptrix.features.dc_converters")
-                .map(String::as_str),
-            Some("true")
+            meta.get("rpf_version").map(String::as_str),
+            Some(crate::RPF_VERSION)
         );
-        assert_eq!(meta.get("rpf_version").map(String::as_str), Some("v0.14.6"));
+    }
+
+    #[test]
+    fn empty_converters_still_require_canonical_fields() {
+        let line = worked_line();
+        let empty = empty_dc_converters_batch();
+        validate_dc_converters(&line, &empty).unwrap();
+        let mut columns: Vec<_> = (0..empty.num_columns()).collect();
+        columns.swap(0, 1);
+        assert!(validate_dc_converters(&line, &empty.project(&columns).unwrap()).is_err());
     }
 
     #[test]

@@ -25,8 +25,8 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v6
 
-      - name: Setup Rust 1.97.1 (rustfmt + clippy)
-        uses: dtolnay/rust-toolchain@1.97.1
+      - name: Setup Rust 1.99.1 (rustfmt + clippy)
+        uses: dtolnay/rust-toolchain@1.99.1
         with:
           components: rustfmt, clippy
 
