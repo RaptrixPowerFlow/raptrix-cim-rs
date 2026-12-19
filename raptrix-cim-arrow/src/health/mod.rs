@@ -833,12 +833,23 @@ fn grade_case(
         ));
     }
 
-    if topology.island_count > 4 {
+    let active_electrical_islands = 1 + topology.detached_active_network_island_count;
+    if active_electrical_islands > 4 {
         rules.push((
             RpfHealthGrade::Pathological,
             format!(
-                "fragmented topology: {} electrical islands",
+                "fragmented topology: {active_electrical_islands} active electrical islands ({} total components)",
                 topology.island_count
+            ),
+        ));
+    } else if topology.island_count > 4 {
+        let isolated_stubs = topology
+            .island_count
+            .saturating_sub(active_electrical_islands);
+        rules.push((
+            RpfHealthGrade::Caution,
+            format!(
+                "{isolated_stubs} isolated single-bus stub(s) ({active_electrical_islands} active electrical island(s))"
             ),
         ));
     }
