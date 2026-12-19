@@ -9,7 +9,13 @@ Raptrix CIM-Arrow — High-performance open CIM profile by Raptrix Power
 
 Copyright (c) 2026 Raptrix Power
 
-## Unreleased
+## Converter 0.8.1 — Active-island case-health grading (2026-12-19)
+
+### Converter release: Crate version 0.8.1 (raptrix-cim-arrow) / 0.8.1 (raptrix-cim-rs) | Arrow schema v0.14.7
+
+- Grade topology fragmentation in `grade_case` using active electrical islands (`1 + detached_active_network_island_count > 4` => `Pathological`) and report dead isolated single-bus stubs as `Caution`.
+
+## Converter 0.8.0 — RPF v0.14.7 clean-cut schema contract (2026-12-14)
 
 ### Converter release: Crate version 0.8.0 (raptrix-cim-arrow) / 0.8.0 (raptrix-cim-rs) | Arrow schema v0.14.7
 

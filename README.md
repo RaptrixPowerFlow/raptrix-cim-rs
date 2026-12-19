@@ -170,7 +170,7 @@ RPF standardization here is intentional: it enables direct CIM-to-powerflow inte
 
 ### Versioning Policy
 
-The file-format contract is at schema **`v0.14.7`** while the converter crate release is **`0.8.0`**. Both workspace crates move together. Schema numbering is independent.
+The file-format contract is at schema **`v0.14.7`** while the converter crate release is **`0.8.1`**. Both workspace crates move together. Schema numbering is independent.
 
 This is a **breaking pre-freeze exception**. Readers accept only `v0.14.7` or `0.14.7`. Writers always emit `v0.14.7` with one canonical layout per table. No older file, snapshot dialect or type coercion is supported. `v0.15.0` remains reserved for the external freeze.
 
@@ -621,3 +621,4 @@ to implementation tasks with much less ambiguity.
 Raptrix CIM-Arrow — High-performance open CIM profile by Raptrix Power
 
 Copyright (c) 2026 Raptrix Power
+
